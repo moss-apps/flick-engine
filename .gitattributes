@@ -1,0 +1,17 @@
+* text=auto eol=lf
+
+*.so binary
+*.a binary
+*.jar binary
+*.aar binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.wav binary
+*.flac binary
+*.dsf binary
+*.dff binary
+*.wv binary
+*.zip binary

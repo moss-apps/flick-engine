@@ -1,10 +1,15 @@
 # Flick Engine
 
+[![CI](https://github.com/moss-apps/flick-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/moss-apps/flick-engine/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Status: incubation](https://img.shields.io/badge/status-incubation-orange.svg)](#status)
+
 An Android-first, open-source high-fidelity audio engine library, extracted
 from [Flick Player](https://github.com/moss-apps/Flick).
 
-> **Status: incubation.** The engine is being extracted from Flick Player.
-> The public API, packaging, and release process are not finalized yet.
+> **Status: incubation.** Flick Engine is being extracted from Flick Player.
+> There is no publishable SDK or binary release yet. The public API, packaging,
+> and release process are still being designed.
 
 ## Goal
 
@@ -18,10 +23,22 @@ capabilities Flick Player is built on:
 - Full DSP chain (31-band PEQ, dynamics, convolution reverb, crossfeed)
 - Gapless playback and crossfade
 - Explicit, honest output diagnostics — requested vs. negotiated format,
-  output route, clock and transport health; no silent resampling,
+  output route, clock and transport health — with no silent resampling,
   truncation, or format substitution
 
-Flick Player is the reference implementation and first consumer.
+Flick Player is the reference implementation and first consumer of the engine.
+
+## Design principles
+
+- **Android only, minSdk 26.** No desktop or iOS paths.
+- **One engine implementation.** Host adapters (Kotlin SDK, Flutter binding)
+  stay thin; no host reimplements playback.
+- **Engine reports, host decides.** Requested vs. negotiated format and any
+  fallback are reported explicitly so the host can choose its policy.
+- **Honest fidelity claims.** Diagnostics distinguish configured, negotiated,
+  transport-healthy, and independently verified output. Source-to-wire identity
+  is not claimed without measurement.
+- **No ads, tracking, telemetry, or premium gating.**
 
 ## Planned layout
 
@@ -38,11 +55,24 @@ docs/           # SDK documentation
 
 The layout will be introduced incrementally as the extraction progresses.
 
-## Platform
+## Roadmap
 
-- Android only, minSdk 26
-- Core written in Rust
-- No ads, tracking, telemetry, or premium gating
+1. Extract the Rust playback core into this repository and decouple it from
+   Flick Player and Flutter Rust Bridge.
+2. Provide a Kotlin-first Android SDK with JNI bindings, USB permission and
+   attachment handling, and prebuilt AARs.
+3. Prove the boundary with a standalone Kotlin demo app that uses only the
+   public SDK.
+4. Complete the native-dependency licensing audit, then publish versioned
+   releases.
+
+See [`CHANGELOG.md`](CHANGELOG.md) for progress.
+
+## Contributing
+
+Contributions are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). Please
+follow the [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). For security issues, do
+**not** open a public issue — follow [`SECURITY.md`](SECURITY.md).
 
 ## License
 

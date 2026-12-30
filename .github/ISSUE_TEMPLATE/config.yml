@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & ideas
+    url: https://github.com/moss-apps/flick-engine/discussions
+    about: Ask questions, share setups, or discuss ideas in Discussions.
+  - name: Contributing guide
+    url: https://github.com/moss-apps/flick-engine/blob/main/CONTRIBUTING.md
+    about: Scope, invariants, and PR expectations.
+  - name: Report a security vulnerability
+    url: https://github.com/moss-apps/flick-engine/security/advisories/new
+    about: Report privately — never in a public issue.
