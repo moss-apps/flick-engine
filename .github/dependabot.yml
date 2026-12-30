@@ -1,14 +1,5 @@
 version: 2
 updates:
-  - package-ecosystem: cargo
-    directory: /
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      cargo:
-        patterns: ["*"]
-
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -18,11 +9,22 @@ updates:
       github-actions:
         patterns: ["*"]
 
-  - package-ecosystem: gradle
-    directory: /android
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      gradle:
-        patterns: ["*"]
+  # Enable once the Rust workspace (Cargo.toml) is added at the repository root:
+  # - package-ecosystem: cargo
+  #   directory: /
+  #   schedule:
+  #     interval: weekly
+  #   open-pull-requests-limit: 5
+  #   groups:
+  #     cargo:
+  #       patterns: ["*"]
+
+  # Enable once the Android SDK project (android/gradlew) is added:
+  # - package-ecosystem: gradle
+  #   directory: /android
+  #   schedule:
+  #     interval: weekly
+  #   open-pull-requests-limit: 5
+  #   groups:
+  #     gradle:
+  #       patterns: ["*"]
