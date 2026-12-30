@@ -1,0 +1,33 @@
+# Miscellaneous
+*.log
+*.swp
+.DS_Store
+.idea/
+
+# IntelliJ / VS Code
+*.iml
+.vscode/
+
+# Rust
+/target/
+**/target/
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+*.aar
+
+# NDK / native build outputs
+**/jniLibs/
+**/*.so
+*.cargo/
+
+# Signing and machine-local secrets
+key.properties
+*.jks
+*.keystore
+.env
+.env.local
