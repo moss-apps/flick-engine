@@ -62,6 +62,12 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install native build dependencies
+        if: steps.detect.outputs.present == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libusb-1.0-0-dev pkg-config clang libclang-dev
+
       - uses: Swatinem/rust-cache@v2
         if: steps.detect.outputs.present == 'true'
 
@@ -76,6 +82,52 @@ jobs:
       - name: cargo test
         if: steps.detect.outputs.present == 'true'
         run: cargo test --workspace
+
+  rust-android:
+    name: Rust Android (arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Detect Rust workspace
+        id: detect
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No Cargo.toml at repository root yet; Android Rust build skipped."
+          fi
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        if: steps.detect.outputs.present == 'true'
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        if: steps.detect.outputs.present == 'true'
+        uses: baptiste0928/cargo-install@v3
+        with:
+          crate: cargo-ndk
+
+      - name: Setup Android NDK
+        id: ndk
+        if: steps.detect.outputs.present == 'true'
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.detect.outputs.present == 'true'
+        with:
+          key: android-aarch64
+
+      - name: cargo ndk build
+        if: steps.detect.outputs.present == 'true'
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: cargo ndk --target aarch64-linux-android build -p flick-engine-core
 
   android:
     name: Android SDK
