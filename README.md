@@ -7,9 +7,10 @@
 An Android-first, open-source high-fidelity audio engine library, extracted
 from [Flick Player](https://github.com/moss-apps/Flick).
 
-> **Status: incubation.** Flick Engine is being extracted from Flick Player.
-> There is no publishable SDK or binary release yet. The public API, packaging,
-> and release process are still being designed.
+> **Status: early extraction.** The Rust playback core has been extracted into
+> this repository and builds independently of Flutter/Flick Player. There is no
+> publishable SDK or binary release yet. The public API, packaging, and release
+> process are still being designed.
 
 ## Goal
 
@@ -40,31 +41,37 @@ Flick Player is the reference implementation and first consumer of the engine.
   is not claimed without measurement.
 - **No ads, tracking, telemetry, or premium gating.**
 
-## Planned layout
+## Layout (in progress)
 
 ```text
-core/           # Rust playback engine
-decoders/       # Format decoders
-dsp/            # DSP chain
-usb/            # UAC 2.0 USB audio
-android/        # Kotlin SDK + JNI
-bindings/       # Thin host adapters (e.g. Flutter)
-examples/       # Standalone Android player demo
-docs/           # SDK documentation
+core/           # flick-engine-core: decoders, DSP, playback, UAC2
+vendor/         # Patched/native dependency sources
+android/        # Kotlin SDK + JNI (planned)
+bindings/       # Thin host adapters (planned; Flutter adapter stays in Flick Player)
+examples/       # Standalone Android player demo (planned)
+docs/           # Architecture, development records, licensing inventory, SDK docs
 ```
 
-The layout will be introduced incrementally as the extraction progresses.
+The layout is introduced incrementally as the extraction progresses. See
+[`docs/architecture/engine-boundaries.md`](docs/architecture/engine-boundaries.md)
+for the current dependency rules and
+[`docs/licensing/native-dependency-inventory.md`](docs/licensing/native-dependency-inventory.md)
+for the pre-release licensing audit status.
 
 ## Roadmap
 
-1. Extract the Rust playback core into this repository and decouple it from
-   Flick Player and Flutter Rust Bridge.
+1. **In progress:** extract the Rust playback core into this repository and
+   decouple it from Flick Player and Flutter Rust Bridge. The core modules are
+   now here and host-independent at the source/import boundary; the owned
+   public engine API and Flick Player dependency swap are next.
 2. Provide a Kotlin-first Android SDK with JNI bindings, USB permission and
    attachment handling, and prebuilt AARs.
 3. Prove the boundary with a standalone Kotlin demo app that uses only the
    public SDK.
 4. Complete the native-dependency licensing audit, then publish versioned
    releases.
+5. Planned follow-ups: Media3 adapter, public Flutter plugin, multi-instance
+   engine support, and extended ABI/emulator coverage.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for progress.
 

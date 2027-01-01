@@ -24,6 +24,8 @@ local.properties
 **/jniLibs/
 **/*.so
 *.cargo/
+!.cargo/
+!.cargo/config.toml
 
 # Signing and machine-local secrets
 key.properties

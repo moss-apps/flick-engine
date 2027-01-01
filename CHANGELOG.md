@@ -12,3 +12,13 @@ once releases begin.
 
 - Initial repository scaffolding: README, license, contributing guide, code of
   conduct, security policy, issue/PR templates, and CI.
+- `flick-engine-core` Cargo workspace containing the extracted audio decoders,
+  DSP chain, playback engine, DSD paths, UAC2 implementation, and Android
+  output backends.
+- Core-owned engine state module for pending playback settings and DSD/ USB
+  context, plus a host-programmable logging sink.
+- Boundary test preventing Flutter Rust Bridge and Flick Player application
+  imports from returning to the core.
+- Dependency-boundary architecture notes, native dependency licensing inventory,
+  and Phase 1A regression baseline record.
+- Android arm64 Rust cross-build check in CI.

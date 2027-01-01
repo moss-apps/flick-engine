@@ -8,13 +8,15 @@
 
 ## Checklist
 
-- [ ] `cargo fmt --all -- --check` passes (if Rust code changed)
-- [ ] `cargo clippy --workspace --all-targets` passes (if Rust code changed)
-- [ ] `cargo test --workspace` passes (if Rust code changed)
+- [ ] Rust changes: `cargo fmt --all -- --check` passes
+- [ ] Rust changes: `cargo clippy --workspace --all-targets` passes
+- [ ] Rust changes: `cargo test --workspace` passes
 - [ ] Android SDK checks pass (if Kotlin/Android code changed)
-- [ ] Tested on real hardware if the change touches USB/DAC output or the audio path
+- [ ] Built and ran the demo app if the change touches a playback path
+- [ ] Generated code regenerated and committed if JNI/bridge models changed
 - [ ] `CHANGELOG.md` updated for user-facing changes
 - [ ] No secrets, keys, tokens, or machine-local files committed
 - [ ] One change per PR; no unrelated reformatting in the same diff
-- [ ] Audio format/packing/DSP/routing/verification changes: docs updated and claims match source
-- [ ] Evidence claims distinguish implemented, tests present/executed, and hardware-observed; no bit-perfect claim without source-to-wire evidence
+- [ ] Hardware tested if the Rust audio engine or USB/DAC output changed
+- [ ] Audio format/packing/DSP/routing/verification changes: linked docs updated and claims match source (N/A for docs-only or unrelated changes)
+- [ ] Evidence claims distinguish implemented, tests present/executed, and hardware-observed; no new bit-perfect claim without source-to-wire evidence
