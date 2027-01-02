@@ -1,8 +1,13 @@
-//! Public contract tests for Phase 1B playback orchestration.
+//! Public contract tests for playback orchestration and the owned lifecycle.
 
 use flick_engine_core::audio::dsd_engine::dsd::{DsdOutputMode, DsdRate};
+use flick_engine_core::audio::engine::{create_audio_engine, AudioApiPreference};
+use flick_engine_core::audio::manager::EngineManager;
 use flick_engine_core::audio::source::{PlaybackRange, SourceIdentity};
 use flick_engine_core::playback::controller::{wait_for_native_completion, wait_for_play_start};
+use flick_engine_core::playback::negotiation::{
+    ensure_audio_engine, resolve_dsd_engine_sample_rate, resolve_track_playback_output_sample_rate,
+};
 use flick_engine_core::playback::preparation::{
     playback_range_for_path, prepare_decoder_source, validate_play_position,
     validate_playback_range,
@@ -11,16 +16,13 @@ use flick_engine_core::playback::queue::{
     decide_queue_plan, queue_compatible_with_engine, raw_wire_mode, QueueOutcome,
     QueuePlanDecision, QueueSkipReason, TrackEnginePlan,
 };
-#[cfg(not(all(target_os = "android", feature = "uac2")))]
-use flick_engine_core::playback::usb_resume::{
-    arm_usb_idle_resume, armed_usb_idle_resume, finish_usb_idle_resume, has_usb_idle_resume,
-    release_paused_usb_output,
-};
 use flick_engine_core::playback::{
     FidelityStatus, PlaybackController, PlaybackError, DEFAULT_ENGINE_SAMPLE_RATE,
 };
-use flick_engine_core::state::effective_dsd_output_mode_for_rate_and_channels;
+use flick_engine_core::state::{effective_dsd_output_mode_for_rate_and_channels, EngineState};
+use flick_engine_core::{EngineConfig, FlickEngine};
 use std::path::Path;
+use std::sync::Arc;
 
 #[test]
 fn invalid_positions_and_ranges_are_typed_errors() {
@@ -48,9 +50,10 @@ fn cue_ranges_are_explicitly_unsupported_on_dsd_and_wavpack() {
         start_secs: 1.0,
         end_secs: Some(2.0),
     };
+    let engine = FlickEngine::new();
     for path in ["track.dsf", "track.wv"] {
         assert!(matches!(
-            prepare_decoder_source(Path::new(path), None, 48_000, 2, range),
+            prepare_decoder_source(&engine, Path::new(path), None, 48_000, 2, range),
             Err(PlaybackError::UnsupportedFormat(_))
         ));
     }
@@ -179,12 +182,122 @@ fn diagnostics_never_claim_fidelity_beyond_not_measured() {
 #[test]
 #[cfg(not(all(target_os = "android", feature = "uac2")))]
 fn usb_resume_mechanisms_are_unavailable_without_android_uac2() {
-    assert_eq!(armed_usb_idle_resume(), None);
-    assert!(!has_usb_idle_resume());
-    assert_eq!(release_paused_usb_output().unwrap(), None);
-    assert!(finish_usb_idle_resume(1, false).is_ok());
+    let engine = FlickEngine::new();
+    assert_eq!(engine.armed_usb_idle_resume(), None);
+    assert!(!engine.has_usb_idle_resume());
+    assert_eq!(engine.release_paused_usb_output().unwrap(), None);
+    assert!(engine.finish_usb_idle_resume(1, false).is_ok());
     assert!(matches!(
-        arm_usb_idle_resume(1),
+        engine.arm_usb_idle_resume(1),
         Err(PlaybackError::OutputUnavailable(_))
     ));
+}
+
+#[test]
+fn owned_engine_lifecycle_enforces_single_active_and_release() {
+    // A synchronous release or drop must also work inside an async host.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let first = FlickEngine::create(EngineConfig::default()).unwrap();
+        let clone = first.clone();
+        assert!(matches!(
+            FlickEngine::create(EngineConfig::default()),
+            Err(PlaybackError::EngineAlreadyActive)
+        ));
+
+        let shared = FlickEngine::shared();
+        for engine in [FlickEngine::new(), shared.clone()] {
+            assert_eq!(
+                ensure_audio_engine(&engine, None),
+                Err(PlaybackError::EngineAlreadyActive)
+            );
+            assert_eq!(
+                resolve_track_playback_output_sample_rate(&engine, Some(48_000), true),
+                Err(PlaybackError::EngineAlreadyActive)
+            );
+            engine.release().unwrap();
+        }
+        assert!(shared.is_released());
+        assert!(!FlickEngine::shared().is_released());
+        let manager = EngineManager::new();
+        assert_eq!(
+            manager.ensure_rust_engine(None, vec![], None).unwrap_err(),
+            "An engine is already active in this process"
+        );
+        let low_level = create_audio_engine(
+            None,
+            false,
+            true,
+            vec![],
+            AudioApiPreference::Auto,
+            None,
+            Arc::new(EngineState::new()),
+        );
+        assert_eq!(
+            low_level.err().as_deref(),
+            Some("An engine is already active in this process")
+        );
+
+        clone.release().unwrap();
+        assert!(first.is_released());
+        assert_eq!(first.pause(), Err(PlaybackError::EngineReleased));
+        assert_eq!(
+            ensure_audio_engine(&first, None),
+            Err(PlaybackError::EngineReleased)
+        );
+        let second = FlickEngine::create(EngineConfig::default()).unwrap();
+        first.release().unwrap();
+        drop(first);
+        drop(clone);
+        assert!(matches!(
+            FlickEngine::create(EngineConfig::default()),
+            Err(PlaybackError::EngineAlreadyActive)
+        ));
+        drop(second);
+        FlickEngine::create(EngineConfig::default()).unwrap();
+    });
+}
+
+#[test]
+fn engine_configuration_is_owned_per_handle() {
+    let first = FlickEngine::new();
+    let second = FlickEngine::new();
+    let config = EngineConfig {
+        preferred_sample_rate: Some(96_000),
+        dsd_output_mode: DsdOutputMode::Native,
+        repeat_one: true,
+        ..EngineConfig::default()
+    };
+    first.configure(&config).unwrap();
+    assert_eq!(first.config(), config);
+    assert_eq!(first.diagnostics().requested_dsd_mode, "native");
+    assert_eq!(second.config().dsd_output_mode, DsdOutputMode::Auto);
+    assert_eq!(second.diagnostics().requested_dsd_mode, "auto");
+    first.set_repeat_one(false).unwrap();
+    assert!(!first.config().repeat_one);
+    assert_eq!(
+        resolve_track_playback_output_sample_rate(&first, Some(44_100), false).unwrap(),
+        Some(96_000)
+    );
+    assert_eq!(
+        resolve_track_playback_output_sample_rate(&second, Some(44_100), false).unwrap(),
+        Some(44_100)
+    );
+    assert_eq!(
+        resolve_dsd_engine_sample_rate(&first, DsdRate::Dsd64, 2, DsdOutputMode::Dop, false)
+            .unwrap(),
+        Some(DsdRate::Dsd64.dop_carrier_rate())
+    );
+
+    let before = first.config();
+    assert!(matches!(
+        first.configure(&EngineConfig {
+            preferred_sample_rate: Some(0),
+            ..EngineConfig::default()
+        }),
+        Err(PlaybackError::InvalidConfiguration(_))
+    ));
+    assert_eq!(first.config(), before);
 }

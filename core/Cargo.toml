@@ -35,7 +35,6 @@ log = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "io-util"] }
 
 rusb = { version = "0.9", optional = true }
 libusb1-sys = { version = "0.7", optional = true }
@@ -70,3 +69,4 @@ soundtouch-sys = { path = "../vendor/soundtouch-sys" }
 
 [dev-dependencies]
 hound = "3.5"
+tokio = { version = "1", features = ["rt"] }
