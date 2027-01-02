@@ -7,7 +7,9 @@
 //! the core reaches back into.
 
 use crate::audio::crossfader::CrossfadeCurve;
+use crate::audio::crossfeed::CrossfeedLevel;
 use crate::audio::dsd_engine::dsd::{DsdOutputMode, DsdRate};
+use crate::audio::engine::AudioEngineHandle;
 use crate::audio::equalizer::EqBandSpec;
 use crate::audio::manager::EngineManager;
 use crate::audio::strategy::OutputStrategy;
@@ -38,37 +40,120 @@ const PENDING_VOLUME_NONE: u32 = 0xFFFF_FFFF;
 // sample-rate change would otherwise drop the new engine to full scale.
 static LAST_VOLUME: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
-static PENDING_XF_ENABLED: AtomicU8 = AtomicU8::new(u8::MAX);
-static PENDING_XF_DURATION: AtomicU32 = AtomicU32::new(0xFFFF_FFFF);
-static PENDING_XF_CURVE: AtomicU8 = AtomicU8::new(u8::MAX);
-
 // While crossfade is enabled the output clock stays pinned to the rate of the
 // track that started playback, so mismatched-rate successors can still be
 // queued and faded; explicit plays still renegotiate to the native rate.
 static CROSSFADE_PINS_OUTPUT_RATE: AtomicBool = AtomicBool::new(false);
 
-// Pending EQ so it survives engine recreation. The band list is a Vec, so this
-// needs a Mutex rather than an atomic.
-static PENDING_EQ: Lazy<Mutex<Option<(bool, f32, Vec<EqBandSpec>)>>> =
-    Lazy::new(|| Mutex::new(None));
+static OUTPUT_SETTINGS: Lazy<parking_lot::Mutex<OutputSettings>> =
+    Lazy::new(|| parking_lot::Mutex::new(OutputSettings::default()));
 
-static PENDING_CROSSFEED: AtomicU32 = AtomicU32::new(u32::MAX);
+// Keep the latest value even after consuming the one-shot pending update.
+// Every replacement output needs the saved configuration.
+struct RetainedSetting<T> {
+    value: Option<T>,
+    pending: bool,
+}
+
+impl<T> Default for RetainedSetting<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            pending: false,
+        }
+    }
+}
+
+impl<T: Clone> RetainedSetting<T> {
+    fn set(&mut self, value: T) {
+        self.value = Some(value);
+        self.pending = true;
+    }
+
+    fn take_pending(&mut self) -> Option<T> {
+        if std::mem::take(&mut self.pending) {
+            self.value.clone()
+        } else {
+            None
+        }
+    }
+
+    fn reapply(&mut self, apply: impl FnOnce(T) -> Result<(), String>) -> Result<(), String> {
+        if let Some(value) = self.value.clone() {
+            apply(value)?;
+            self.pending = false;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct OutputSettings {
+    crossfade: RetainedSetting<(bool, f32)>,
+    crossfade_curve: RetainedSetting<CrossfadeCurve>,
+    equalizer: RetainedSetting<(bool, f32, Vec<EqBandSpec>)>,
+    crossfeed: RetainedSetting<u8>,
+}
+
+impl OutputSettings {
+    fn reapply(&mut self, handle: &AudioEngineHandle) -> Result<(), String> {
+        self.crossfade
+            .reapply(|(enabled, duration)| handle.set_crossfade(enabled, duration))?;
+        self.crossfade_curve
+            .reapply(|curve| handle.set_crossfade_curve(curve))?;
+        self.equalizer
+            .reapply(|(enabled, preamp, specs)| handle.set_equalizer(enabled, preamp, specs))?;
+        self.crossfeed
+            .reapply(|level| handle.set_crossfeed(CrossfeedLevel::from_u8(level)))
+    }
+}
 
 static LAST_DSD_NATIVE_FAILURE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 
-#[cfg(all(target_os = "android", feature = "uac2"))]
+#[cfg(any(test, all(target_os = "android", feature = "uac2")))]
 #[derive(Clone, PartialEq, Eq)]
-enum UsbReconnectTarget {
+pub(crate) enum UsbReconnectTarget {
     Device(String),
     Idle(u64),
     Cancelled(Option<u64>),
 }
 
+#[cfg(any(test, all(target_os = "android", feature = "uac2")))]
+#[derive(Clone, Default)]
+pub(crate) struct UsbReconnectState {
+    pub(crate) target: Option<UsbReconnectTarget>,
+    pub(crate) revision: u64,
+}
+
+#[cfg(any(test, all(target_os = "android", feature = "uac2")))]
+impl UsbReconnectState {
+    pub(crate) fn replace(&mut self, target: Option<UsbReconnectTarget>) {
+        if self.target.is_some() || target.is_some() {
+            self.target = target;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn idle_ticket(&self) -> Option<u64> {
+        match self.target.as_ref() {
+            Some(UsbReconnectTarget::Idle(ticket)) => Some(*ticket),
+            Some(UsbReconnectTarget::Cancelled(ticket)) => *ticket,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clear_idle_ticket(&mut self, ticket: u64) {
+        if self.idle_ticket() == Some(ticket) {
+            self.replace(None);
+        }
+    }
+}
+
 // Scoped by a serialized reconnect request. Also covers the second engine
 // negotiation after the decoder discovers the actual rate.
 #[cfg(all(target_os = "android", feature = "uac2"))]
-static USB_RECONNECT_TARGET: Lazy<parking_lot::Mutex<Option<UsbReconnectTarget>>> =
-    Lazy::new(|| parking_lot::Mutex::new(None));
+pub(crate) static USB_RECONNECT_TARGET: Lazy<parking_lot::Mutex<UsbReconnectState>> =
+    Lazy::new(|| parking_lot::Mutex::new(UsbReconnectState::default()));
 
 pub fn current_dsd_output_mode() -> DsdOutputMode {
     match DSD_OUTPUT_MODE.load(Ordering::Relaxed) {
@@ -108,24 +193,43 @@ pub fn dsd_fallback_reason(
     transport: Option<&str>,
     excluded_strategies: &[OutputStrategy],
 ) -> Option<&'static str> {
+    let dop_fallback = excluded_strategies
+        .contains(&OutputStrategy::DsdDoP)
+        .then_some(DopFallback::VerificationFailed);
+    dsd_delivery_fallback_reason(requested, effective_mode, transport, dop_fallback)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DopFallback {
+    Unavailable,
+    VerificationFailed,
+}
+
+impl DopFallback {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unavailable => "dop_unavailable",
+            Self::VerificationFailed => "dop_verification_failed",
+        }
+    }
+}
+
+pub(crate) fn dsd_delivery_fallback_reason(
+    requested: DsdOutputMode,
+    effective_mode: Option<&str>,
+    transport: Option<&str>,
+    dop_fallback: Option<DopFallback>,
+) -> Option<&'static str> {
     let effective = effective_mode?;
     if transport == Some("usb-pcm-folddown") {
         return Some("multichannel_folddown");
     }
     match requested {
         DsdOutputMode::Dop if effective != "dop" => {
-            Some(if excluded_strategies.contains(&OutputStrategy::DsdDoP) {
-                "dop_verification_failed"
-            } else {
-                "dop_unavailable"
-            })
+            Some(dop_fallback.unwrap_or(DopFallback::Unavailable).label())
         }
         DsdOutputMode::Native if effective != "native" => Some("native_unavailable"),
-        DsdOutputMode::Auto
-            if effective == "pcm" && excluded_strategies.contains(&OutputStrategy::DsdDoP) =>
-        {
-            Some("dop_verification_failed")
-        }
+        DsdOutputMode::Auto if effective == "pcm" => dop_fallback.map(DopFallback::label),
         _ => None,
     }
 }
@@ -349,20 +453,14 @@ pub fn record_dsd_native_failure(error: &str) {
 }
 
 pub fn clear_dsd_track_rate() {
-    {
-        let _guard = lock_dsd_context();
-        clear_dsd_context_locked();
-    }
-    sync_engine_dsd_metadata(None, None, &[]);
+    let _guard = lock_dsd_context();
+    clear_dsd_context_locked();
+    clear_engine_dsd_metadata();
 }
 
-fn sync_engine_dsd_metadata(
-    source_rate: Option<u32>,
-    requested: Option<DsdOutputMode>,
-    excluded_strategies: &[OutputStrategy],
-) {
+fn clear_engine_dsd_metadata() {
     let _ = ENGINE_MANAGER.with_rust_handle_mut(|handle| {
-        handle.set_dsd_runtime_context(source_rate, requested, excluded_strategies);
+        handle.set_dsd_runtime_context(None, None, None);
         Ok(())
     });
 }
@@ -375,19 +473,56 @@ fn clear_dsd_context_locked() {
 
 /// Retire the DSD negotiation context only if no newer track claimed it.
 pub fn clear_dsd_context_if_generation(expected: u32) -> bool {
-    let cleared = {
-        let _guard = lock_dsd_context();
-        if DSD_CONTEXT_GENERATION.load(Ordering::Acquire) == expected {
-            clear_dsd_context_locked();
-            true
-        } else {
-            false
-        }
-    };
-    if cleared {
-        sync_engine_dsd_metadata(None, None, &[]);
+    let _guard = lock_dsd_context();
+    if DSD_CONTEXT_GENERATION.load(Ordering::Acquire) != expected {
+        return false;
     }
-    cleared
+    clear_dsd_context_locked();
+    clear_engine_dsd_metadata();
+    true
+}
+
+/// Context used while selecting an output for a prospective track. Runtime
+/// metadata on a reused handle is refreshed only after command submission,
+/// and the generation advances only once the new context is committed.
+pub(crate) struct DsdContextChange {
+    previous_rate: u32,
+    previous_channels: u32,
+    generation: u32,
+}
+
+pub(crate) fn stage_dsd_context(track: Option<(u32, u16)>) -> DsdContextChange {
+    let _guard = lock_dsd_context();
+    let (rate, channels) = track.unwrap_or_default();
+    let previous_rate = CURRENT_DSD_TRACK_RATE.swap(rate, Ordering::Relaxed);
+    let previous_channels =
+        CURRENT_DSD_SOURCE_CHANNELS.swap(u32::from(channels), Ordering::Relaxed);
+    DsdContextChange {
+        previous_rate,
+        previous_channels,
+        generation: DSD_CONTEXT_GENERATION.load(Ordering::Acquire),
+    }
+}
+
+impl DsdContextChange {
+    pub(crate) fn commit(self) {
+        let _guard = lock_dsd_context();
+        if DSD_CONTEXT_GENERATION.load(Ordering::Acquire) == self.generation {
+            DSD_CONTEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn rollback(self, previous_output_retained: bool) {
+        if !previous_output_retained {
+            clear_dsd_context_if_generation(self.generation);
+            return;
+        }
+        let _guard = lock_dsd_context();
+        if DSD_CONTEXT_GENERATION.load(Ordering::Acquire) == self.generation {
+            CURRENT_DSD_TRACK_RATE.store(self.previous_rate, Ordering::Relaxed);
+            CURRENT_DSD_SOURCE_CHANNELS.store(self.previous_channels, Ordering::Relaxed);
+        }
+    }
 }
 
 pub fn dsd_context_generation() -> u32 {
@@ -417,17 +552,13 @@ pub fn current_dsd_source_channels() -> Option<u16> {
 }
 
 pub fn set_pending_volume(volume: f32) {
-    PENDING_VOLUME.store(volume.to_bits(), Ordering::Relaxed);
     LAST_VOLUME.store(volume.to_bits(), Ordering::Relaxed);
+    PENDING_VOLUME.store(volume.to_bits(), Ordering::Relaxed);
 }
 
 pub fn take_pending_volume() -> Option<f32> {
-    let bits = PENDING_VOLUME.load(Ordering::Relaxed);
-    if bits == PENDING_VOLUME_NONE {
-        return None;
-    }
-    PENDING_VOLUME.store(PENDING_VOLUME_NONE, Ordering::Relaxed);
-    Some(f32::from_bits(bits))
+    let bits = PENDING_VOLUME.swap(PENDING_VOLUME_NONE, Ordering::Relaxed);
+    (bits != PENDING_VOLUME_NONE).then(|| f32::from_bits(bits))
 }
 
 pub fn last_volume() -> f32 {
@@ -435,61 +566,53 @@ pub fn last_volume() -> f32 {
 }
 
 pub fn set_pending_crossfade(enabled: bool, duration_secs: f32) {
-    PENDING_XF_ENABLED.store(if enabled { 1 } else { 0 }, Ordering::Relaxed);
-    PENDING_XF_DURATION.store(duration_secs.to_bits(), Ordering::Relaxed);
+    OUTPUT_SETTINGS
+        .lock()
+        .crossfade
+        .set((enabled, duration_secs));
 }
 
 pub fn set_pending_crossfade_curve(curve: CrossfadeCurve) {
-    let raw = match curve {
-        CrossfadeCurve::EqualPower => 0,
-        CrossfadeCurve::Linear => 1,
-        CrossfadeCurve::SquareRoot => 2,
-        CrossfadeCurve::SCurve => 3,
-    };
-    PENDING_XF_CURVE.store(raw, Ordering::Relaxed);
+    OUTPUT_SETTINGS.lock().crossfade_curve.set(curve);
 }
 
 pub fn take_pending_crossfade() -> Option<(bool, f32, CrossfadeCurve)> {
-    let enabled_raw = PENDING_XF_ENABLED.swap(u8::MAX, Ordering::Relaxed);
-    if enabled_raw == u8::MAX {
-        return None;
-    }
-    let enabled = enabled_raw == 1;
-    let dur_bits = PENDING_XF_DURATION.swap(0xFFFF_FFFF, Ordering::Relaxed);
-    let duration_secs = if dur_bits == 0xFFFF_FFFF {
-        3.0
-    } else {
-        f32::from_bits(dur_bits)
-    };
-    let curve_raw = PENDING_XF_CURVE.swap(u8::MAX, Ordering::Relaxed);
-    let curve = match curve_raw {
-        1 => CrossfadeCurve::Linear,
-        2 => CrossfadeCurve::SquareRoot,
-        3 => CrossfadeCurve::SCurve,
-        _ => CrossfadeCurve::EqualPower,
-    };
+    let mut settings = OUTPUT_SETTINGS.lock();
+    let (enabled, duration_secs) = settings.crossfade.take_pending()?;
+    let curve = settings
+        .crossfade_curve
+        .take_pending()
+        .unwrap_or(CrossfadeCurve::EqualPower);
     Some((enabled, duration_secs, curve))
 }
 
 pub fn set_pending_equalizer(enabled: bool, preamp_db: f32, specs: Vec<EqBandSpec>) {
-    *PENDING_EQ.lock().expect("pending eq poisoned") = Some((enabled, preamp_db, specs));
+    OUTPUT_SETTINGS
+        .lock()
+        .equalizer
+        .set((enabled, preamp_db, specs));
 }
 
 pub fn take_pending_equalizer() -> Option<(bool, f32, Vec<EqBandSpec>)> {
-    PENDING_EQ.lock().expect("pending eq poisoned").take()
+    OUTPUT_SETTINGS.lock().equalizer.take_pending()
 }
 
 pub fn set_pending_crossfeed(level: u8) {
-    PENDING_CROSSFEED.store(level as u32, Ordering::Relaxed);
+    OUTPUT_SETTINGS.lock().crossfeed.set(level);
 }
 
 pub fn take_pending_crossfeed() -> Option<u8> {
-    let raw = PENDING_CROSSFEED.swap(u32::MAX, Ordering::Relaxed);
-    if raw == u32::MAX {
-        None
-    } else {
-        Some(raw as u8)
+    OUTPUT_SETTINGS.lock().crossfeed.take_pending()
+}
+
+pub(crate) fn restore_output_settings(handle: &AudioEngineHandle) -> Result<(), String> {
+    handle.set_volume(take_pending_volume().unwrap_or_else(last_volume))?;
+    let mut settings = OUTPUT_SETTINGS.lock();
+    settings.reapply(handle)?;
+    if let Some((enabled, _)) = settings.crossfade.value {
+        set_crossfade_pins_output_rate(enabled);
     }
+    Ok(())
 }
 
 pub fn crossfade_pins_output_rate() -> bool {
@@ -504,27 +627,18 @@ pub fn set_crossfade_pins_output_rate(enabled: bool) {
 pub fn set_android_usb_reconnect_target(device_name: Option<String>, cancel: bool) {
     let mut target = USB_RECONNECT_TARGET.lock();
     if cancel {
-        if let Some(current) = target.as_ref() {
-            let idle = match current {
-                UsbReconnectTarget::Idle(ticket) => Some(*ticket),
-                UsbReconnectTarget::Cancelled(ticket) => *ticket,
-                UsbReconnectTarget::Device(_) => None,
-            };
-            *target = Some(UsbReconnectTarget::Cancelled(idle));
+        if target.target.is_some() {
+            let idle = target.idle_ticket();
+            target.replace(Some(UsbReconnectTarget::Cancelled(idle)));
         }
     } else {
-        *target = device_name.map(UsbReconnectTarget::Device);
+        target.replace(device_name.map(UsbReconnectTarget::Device));
     }
 }
 
 #[cfg(all(target_os = "android", feature = "uac2"))]
 pub fn armed_usb_idle_resume() -> Option<u64> {
-    let target = USB_RECONNECT_TARGET.lock();
-    match target.as_ref() {
-        Some(UsbReconnectTarget::Idle(ticket)) => Some(*ticket),
-        Some(UsbReconnectTarget::Cancelled(ticket)) => *ticket,
-        _ => None,
-    }
+    USB_RECONNECT_TARGET.lock().idle_ticket()
 }
 
 #[cfg(not(all(target_os = "android", feature = "uac2")))]
@@ -566,6 +680,59 @@ mod tests {
         assert_eq!(bands.len(), 1);
         assert_eq!(bands[0].freq_hz, 1000.0);
         assert!(take_pending_equalizer().is_none());
+    }
+
+    #[test]
+    fn saved_settings_are_reapplied_to_each_replacement_output() {
+        use crate::audio::commands::AudioCommand;
+        use crate::audio::equalizer::EqBandType;
+
+        let mut settings = OutputSettings::default();
+        settings.crossfade.set((true, 2.5));
+        settings.crossfade_curve.set(CrossfadeCurve::Linear);
+        settings.equalizer.set((
+            true,
+            -1.0,
+            vec![EqBandSpec {
+                band_type: EqBandType::Peaking,
+                freq_hz: 1_000.0,
+                gain_db: 3.0,
+                q: 1.2,
+            }],
+        ));
+        settings.crossfeed.set(CrossfeedLevel::CrossfeedEasy as u8);
+        for rate in [44_100, 48_000] {
+            let (handle, commands) = AudioEngineHandle::without_output_for_test(rate);
+            settings.reapply(&handle).unwrap();
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(AudioCommand::SetCrossfade {
+                    enabled: true,
+                    duration_secs: 2.5
+                })
+            ));
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(AudioCommand::SetCrossfadeCurve {
+                    curve: CrossfadeCurve::Linear
+                })
+            ));
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(AudioCommand::SetEqualizer { enabled: true, preamp_db: -1.0, specs })
+                    if specs.len() == 1 && specs[0].freq_hz == 1_000.0
+            ));
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(AudioCommand::SetCrossfeed {
+                    level: CrossfeedLevel::CrossfeedEasy
+                })
+            ));
+            assert!(settings.crossfade.take_pending().is_none());
+            assert!(settings.crossfade_curve.take_pending().is_none());
+            assert!(settings.equalizer.take_pending().is_none());
+            assert!(settings.crossfeed.take_pending().is_none());
+        }
     }
 
     #[test]

@@ -53,6 +53,7 @@ use oboe::{
 };
 use parking_lot::Mutex;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1136,13 +1137,15 @@ impl AudioCallbackData {
             && !replaygain
     }
 
-    /// Whether crossfade may run. Crossfade requires the DSP path (not
-    /// passthrough) AND must be suppressed under 432 Hz tuning, because the
-    /// crossfade mix branch bypasses the speed resampler and would emit audio
-    /// at the wrong pitch while the engine is pinned to 432/440.
+    /// Whether crossfade may run. Raw DSD and passthrough bypass the mixer.
+    /// The crossfade mix also bypasses the speed resampler, so it must be
+    /// suppressed under 432 Hz tuning.
     #[inline]
     pub fn is_crossfade_allowed(&self) -> bool {
-        !self.is_passthrough() && !self.tuning_432hz_enabled.load(Ordering::Relaxed)
+        self.engine_dsd_mode() == EngineDsdMode::Pcm
+            && !self.is_dop()
+            && !self.is_passthrough()
+            && !self.tuning_432hz_enabled.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -1204,7 +1207,7 @@ impl AudioCallbackData {
             let base_mode = self.base_pipeline_mode.load(Ordering::Relaxed);
             self.pipeline_mode.store(base_mode, Ordering::Relaxed);
         }
-        self.set_dop_wire_silence(active);
+        self.set_dop_wire_silence(active && self.engine_dsd_mode() != EngineDsdMode::Native);
     }
 
     pub fn reconfigure_sample_rate(&self, sample_rate: u32) {
@@ -1308,7 +1311,7 @@ unsafe impl Sync for AudioEngineHandle {}
 
 impl AudioEngineHandle {
     #[cfg(test)]
-    pub(super) fn without_output_for_test(sample_rate: u32) -> (Self, Receiver<AudioCommand>) {
+    pub(crate) fn without_output_for_test(sample_rate: u32) -> (Self, Receiver<AudioCommand>) {
         let (command_tx, command_rx) = bounded(8);
         let (_, event_rx) = bounded(8);
         let (finished_tx, _) = bounded(8);
@@ -1369,6 +1372,16 @@ impl AudioEngineHandle {
             .is_some_and(|handle| !handle.is_finished())
     }
 
+    /// Keep a cheap identity for a prepared operation without keeping the
+    /// old stream or callback buffers alive across reconfiguration.
+    pub(crate) fn instance_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
+    pub(crate) fn matches_instance(&self, token: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.shutdown, token)
+    }
+
     /// Play a track.
     pub fn play(&self, path: PathBuf) -> Result<(), String> {
         self.send_command(AudioCommand::Play { path })
@@ -1407,6 +1420,20 @@ impl AudioEngineHandle {
             source,
             decoder_handle,
         })
+    }
+
+    pub(crate) fn queue_next_prepared_with_ack(
+        &self,
+        source: AudioSource,
+        decoder_handle: DecoderHandle,
+    ) -> Result<Receiver<bool>, String> {
+        let (completed, completion) = bounded(1);
+        self.send_command(AudioCommand::QueueNextPreparedWithAck {
+            source,
+            decoder_handle,
+            completed,
+        })?;
+        Ok(completion)
     }
 
     /// Queue pause. Wait for completion outside the manager lock so synchronous
@@ -1679,24 +1706,22 @@ impl AudioEngineHandle {
     }
 
     pub fn get_current_source(&self) -> Option<SourceIdentity> {
+        self.with_active_source(AudioSource::identity)
+    }
+
+    /// Snapshot the active source's identity and immutable format metadata for
+    /// diagnostics polling.
+    pub fn active_source_diagnostics(&self) -> Option<(SourceIdentity, SourceInfo)> {
+        self.with_active_source(|source| (source.identity(), source.info.clone()))
+    }
+
+    pub(crate) fn with_active_source<T>(&self, read: impl FnOnce(&AudioSource) -> T) -> Option<T> {
         let sources = self.callback_data.sources.lock();
         progress_source(
             self.callback_data.crossfade_active.load(Ordering::Relaxed),
             &sources,
         )
-        .map(AudioSource::identity)
-    }
-
-    /// Snapshot the active source's identity and immutable format metadata for
-    /// diagnostics polling. This takes the source lock on the caller thread
-    /// only; the audio callback is unaffected.
-    pub fn active_source_diagnostics(&self) -> Option<(SourceIdentity, SourceInfo)> {
-        let sources = self.callback_data.sources.lock();
-        let source = progress_source(
-            self.callback_data.crossfade_active.load(Ordering::Relaxed),
-            &sources,
-        )?;
-        Some((source.identity(), source.info.clone()))
+        .map(read)
     }
 
     pub fn has_queued_next(&self) -> bool {
@@ -1735,7 +1760,7 @@ impl AudioEngineHandle {
         &mut self,
         source_rate: Option<u32>,
         requested: Option<crate::audio::dsd_engine::dsd::DsdOutputMode>,
-        excluded_strategies: &[OutputStrategy],
+        dop_fallback: Option<crate::state::DopFallback>,
     ) {
         let Some(source_rate) = source_rate else {
             self.output_runtime.dsd_source_rate = None;
@@ -1798,11 +1823,11 @@ impl AudioEngineHandle {
         self.output_runtime.dsd_requested_mode =
             requested.map(|mode| crate::state::dsd_output_mode_label(mode).to_string());
         self.output_runtime.dsd_fallback_reason = requested.and_then(|mode| {
-            crate::state::dsd_fallback_reason(
+            crate::state::dsd_delivery_fallback_reason(
                 mode,
                 Some(effective_mode),
                 Some(&transport),
-                excluded_strategies,
+                dop_fallback,
             )
             .map(str::to_string)
         });
@@ -3178,8 +3203,10 @@ pub fn create_audio_engine(
         } else {
             callback_data.set_pipeline_mode(PipelineMode::Dsp);
         }
-        if is_dsd_dop {
-            callback_data.set_pipeline_mode(PipelineMode::Dop);
+        if is_dsd_dop && verification.bit_perfect {
+            // An idle DoP engine can start from a queued successor. Start
+            // framing at stream setup instead of requiring a preceding play.
+            callback_data.set_dop_override(true);
         }
         output_runtime = build_output_runtime_state(
             desired_shared_strategy,
@@ -5076,6 +5103,19 @@ fn command_processing_loop(
                             &decoders,
                         );
                     }
+                    AudioCommand::QueueNextPreparedWithAck {
+                        source,
+                        decoder_handle,
+                        completed,
+                    } => {
+                        let installed = handle_queue_next_prepared(
+                            source,
+                            decoder_handle,
+                            &callback_data,
+                            &decoders,
+                        );
+                        let _ = completed.try_send(installed);
+                    }
                     AudioCommand::Pause { completed } => {
                         // When the queue has ended, the current source is
                         // empty and state is already Stopped (see the track-ended
@@ -5461,11 +5501,18 @@ fn spawn_decoder_in_range(
 /// not drop the fade/gapless queue: Dart does not re-queue after a plain
 /// replay, so losing the successor here disables the end-of-track handoff.
 /// Any real track change replaces the timeline and its successor with it.
-fn replay_keeps_successor(sources: &SourceProvider, path: &Path, range: PlaybackRange) -> bool {
-    sources
-        .current()
-        .map(|current| current.info.path == path && current.info.range == range)
-        .unwrap_or(false)
+fn replay_keeps_successor(
+    sources: &SourceProvider,
+    path: &Path,
+    range: PlaybackRange,
+    http_origin: Option<&(String, HashMap<String, String>)>,
+) -> bool {
+    sources.current().is_some_and(|current| {
+        current.info.path == path
+            && current.info.range == range
+            // HTTP paths are display labels, not unique stream identifiers.
+            && current.info.http_origin.as_ref() == http_origin
+    })
 }
 
 fn handle_play(
@@ -5487,7 +5534,7 @@ fn handle_play(
     let repeat_one = callback_data.is_repeat_one();
     {
         let mut sources = callback_data.sources.lock();
-        if replay_keeps_successor(&sources, &path, PlaybackRange::default()) {
+        if replay_keeps_successor(&sources, &path, PlaybackRange::default(), None) {
             if repeat_one {
                 // Repeat One replay must start the same track from the top,
                 // not hand off to a successor queued by an earlier mode.
@@ -5563,9 +5610,13 @@ fn handle_play_prepared(
     let mut invalidated_successor: Option<(SourceInfo, f32)> = None;
     let repeat_one = callback_data.is_repeat_one();
     {
-        let path = source.info.path.clone();
         let mut sources = callback_data.sources.lock();
-        if replay_keeps_successor(&sources, &path, source.info.range) {
+        if replay_keeps_successor(
+            &sources,
+            &source.info.path,
+            source.info.range,
+            source.info.http_origin.as_ref(),
+        ) {
             if repeat_one {
                 log::info!("[repeat-one] replay of current track: clearing queued successor");
                 sources.clear_next();
@@ -5591,6 +5642,22 @@ fn handle_play_prepared(
     callback_data
         .crossfade_active
         .store(false, Ordering::Relaxed);
+
+    // Change the render mode after retiring the previous source, as part of
+    // the play command. Preparing or queueing a successor must not change it.
+    use crate::audio::dsd_engine::dsd::DsdOutputMode;
+    match (callback_data.engine_dsd_mode(), source.info.dsd_mode) {
+        (EngineDsdMode::Dop, Some(DsdOutputMode::Dop))
+        | (EngineDsdMode::Native, Some(DsdOutputMode::Native)) => {
+            callback_data.set_dop_override(true);
+        }
+        (EngineDsdMode::Pcm, None | Some(DsdOutputMode::PcmDecimation))
+            if callback_data.is_dop() =>
+        {
+            callback_data.set_dop_override(false);
+        }
+        _ => {}
+    }
 
     start_playback_source(
         source,
@@ -5678,17 +5745,18 @@ fn handle_queue_next_prepared(
     decoder_handle: DecoderHandle,
     callback_data: &AudioCallbackData,
     decoders: &Arc<Mutex<Vec<DecoderHandle>>>,
-) {
+) -> bool {
     if callback_data.is_repeat_one() {
         log::info!(
             "[repeat-one] ignoring prepared queue request for {}",
             source.info.path.display()
         );
         decoder_handle.stop();
-        return;
+        return false;
     }
     source.set_replaygain_db(callback_data.get_replaygain_db());
     queue_playback_source(source, decoder_handle, callback_data, decoders);
+    true
 }
 
 fn start_playback_source(
@@ -5808,8 +5876,8 @@ fn auto_crossfade_may_be_near_end(callback_data: &AudioCallbackData) -> bool {
 ///
 /// Both locks are held across the entire check+start to prevent the audio
 /// callback from doing a hard gapless transition between the remaining check
-/// and the `crossfader.start()` call. Skipped entirely in passthrough
-/// (bit-perfect) and under 432 Hz tuning (see [`AudioCallbackData::is_crossfade_allowed`]).
+/// and the `crossfader.start()` call. See [`AudioCallbackData::is_crossfade_allowed`]
+/// for audio paths that bypass fades.
 ///
 /// `near_end_logged` throttles a diagnostic to one line per approach so a
 /// successor that never becomes ready is visible in logcat instead of failing
@@ -6478,6 +6546,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn manual_skip_uses_a_hard_transition_on_raw_dsd_even_with_crossfade_enabled() {
+        for mode in [EngineDsdMode::Dop, EngineDsdMode::Native] {
+            let data = build_dsd_engine_callback_data(mode);
+            {
+                let mut crossfader = data.crossfader.lock();
+                crossfader.set_enabled(true);
+                crossfader.set_duration(0.5);
+            }
+            let (next, _producer) = AudioSource::new(queued_source_info("next.dsf", 352_800, 2));
+            let next_identity = next.identity();
+            data.sources.lock().queue_next(next);
+            let state = Arc::new(AtomicU8::new(PlaybackState::Idle as u8));
+            let (event_tx, _event_rx) = bounded(8);
+
+            handle_skip_to_next(&data, &state, &event_tx);
+
+            assert_eq!(state.load(Ordering::Relaxed), PlaybackState::Playing as u8);
+            assert_eq!(
+                data.sources.lock().current().map(AudioSource::identity),
+                Some(next_identity)
+            );
+            assert!(!data.crossfade_active.load(Ordering::Relaxed));
+        }
+    }
+
     /// Regression for DSD silence after seeking on a native-DSD DAP.
     ///
     /// A native-DSD engine runs its raw bypass as [`PipelineMode::Dop`], so a
@@ -6623,12 +6717,14 @@ mod tests {
         assert!(replay_keeps_successor(
             &provider,
             std::path::Path::new("a.flac"),
-            PlaybackRange::default()
+            PlaybackRange::default(),
+            None,
         ));
         assert!(!replay_keeps_successor(
             &provider,
             std::path::Path::new("b.flac"),
             PlaybackRange::default(),
+            None,
         ));
 
         // The seek/replay primitive keeps the successor queued.
@@ -6637,6 +6733,7 @@ mod tests {
             &provider,
             std::path::Path::new("a.flac"),
             PlaybackRange::default(),
+            None,
         ));
         assert!(provider.has_next());
     }
@@ -6659,18 +6756,53 @@ mod tests {
         assert!(replay_keeps_successor(
             &provider,
             Path::new("album.flac"),
-            first
+            first,
+            None,
         ));
         assert!(!replay_keeps_successor(
             &provider,
             Path::new("album.flac"),
-            second
+            second,
+            None,
         ));
         assert!(!replay_keeps_successor(
             &provider,
             Path::new("album.flac"),
             PlaybackRange::default(),
+            None,
         ));
+    }
+
+    #[test]
+    fn another_http_origin_with_the_same_label_is_not_a_replay() {
+        let path = Path::new("track.wav");
+        let range = PlaybackRange::default();
+        let mut provider = SourceProvider::new(48_000, 2);
+        let mut current = build_source_with_path("track.wav", &[0.25; 8], 48_000, 2);
+        let origin = (
+            "https://example.test/first/track.wav".into(),
+            HashMap::new(),
+        );
+        let other = (
+            "https://example.test/second/track.wav".into(),
+            HashMap::new(),
+        );
+        current.info.http_origin = Some(origin.clone());
+        provider.set_current(current);
+
+        assert!(replay_keeps_successor(
+            &provider,
+            path,
+            range,
+            Some(&origin)
+        ));
+        assert!(!replay_keeps_successor(
+            &provider,
+            path,
+            range,
+            Some(&other)
+        ));
+        assert!(!replay_keeps_successor(&provider, path, range, None));
     }
 
     #[test]
@@ -7282,6 +7414,72 @@ mod tests {
         thread.join().unwrap();
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(unused_path);
+    }
+
+    #[test]
+    fn prepared_queue_acknowledges_installation_without_changing_active_dop() {
+        use crate::audio::dsd_engine::dsd::{DsdOutputMode, DsdRate};
+
+        let rate = DsdRate::Dsd128;
+        let sample_rate = rate.dop_carrier_rate();
+        let (mut handle, command_rx) = AudioEngineHandle::without_output_for_test(sample_rate);
+        handle.callback_data = Arc::new(build_dsd_engine_callback_data(EngineDsdMode::Dop));
+        let data = Arc::clone(&handle.callback_data);
+        let state = Arc::clone(&handle.state);
+        let decoders = Arc::clone(&handle.decoders);
+        let shutdown = handle.instance_token();
+        let (event_tx, _event_rx) = bounded(8);
+        let worker = std::thread::spawn(move || {
+            command_processing_loop(
+                command_rx,
+                crossbeam_channel::never(),
+                event_tx,
+                data,
+                state,
+                decoders,
+                sample_rate,
+                shutdown,
+                None,
+            );
+        });
+        let source = |path| {
+            let mut info = queued_source_info(path, sample_rate, 2);
+            info.original_sample_rate = rate.sample_rate();
+            info.dsd_mode = Some(DsdOutputMode::Dop);
+            AudioSource::new(info).0
+        };
+
+        let timeout = std::time::Duration::from_secs(2);
+        let (started, current) = handle
+            .play_prepared(source("current.dsf"), DecoderHandle::Lab)
+            .unwrap();
+        started.recv_timeout(timeout).unwrap();
+        assert!(handle
+            .callback_data
+            .dop_wire_silence
+            .load(Ordering::Relaxed));
+
+        handle.set_repeat_one(true).unwrap();
+        let rejected = handle
+            .queue_next_prepared_with_ack(source("rejected.dsf"), DecoderHandle::Lab)
+            .unwrap();
+        assert!(!rejected.recv_timeout(timeout).unwrap());
+        assert!(!handle.has_queued_next());
+
+        handle.set_repeat_one(false).unwrap();
+        let installed = handle
+            .queue_next_prepared_with_ack(source("successor.dsf"), DecoderHandle::Lab)
+            .unwrap();
+        assert!(installed.recv_timeout(timeout).unwrap());
+        assert!(handle.has_queued_next());
+        assert_eq!(handle.get_current_source(), Some(current));
+        assert!(handle.is_dop());
+        assert!(handle
+            .callback_data
+            .dop_wire_silence
+            .load(Ordering::Relaxed));
+        handle.send_command(AudioCommand::Shutdown).unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

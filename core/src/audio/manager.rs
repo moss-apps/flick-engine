@@ -220,11 +220,11 @@ impl EngineManager {
 
     pub fn set_repeat_one(&self, enabled: bool) -> Result<(), String> {
         let mut state = self.state.lock();
-        state.repeat_one = enabled;
-        match state.rust_handle.as_ref() {
-            Some(handle) => handle.set_repeat_one(enabled),
-            None => Ok(()),
+        if let Some(handle) = state.rust_handle.as_ref() {
+            handle.set_repeat_one(enabled)?;
         }
+        state.repeat_one = enabled;
+        Ok(())
     }
 
     pub fn is_repeat_one(&self) -> bool {
@@ -255,10 +255,26 @@ impl EngineManager {
         excluded_strategies: Vec<OutputStrategy>,
         resolved_dsd_mode: Option<DsdOutputMode>,
     ) -> Result<(), String> {
+        self.ensure_rust_engine_and_read(
+            preferred_sample_rate,
+            excluded_strategies,
+            resolved_dsd_mode,
+            |_| (),
+        )
+    }
+
+    pub(crate) fn ensure_rust_engine_and_read<T>(
+        &self,
+        preferred_sample_rate: Option<u32>,
+        excluded_strategies: Vec<OutputStrategy>,
+        resolved_dsd_mode: Option<DsdOutputMode>,
+        read: impl FnOnce(&AudioEngineHandle) -> T,
+    ) -> Result<T, String> {
         self.runtime().block_on(self.ensure_rust_engine_async(
             preferred_sample_rate,
             excluded_strategies,
             resolved_dsd_mode,
+            read,
         ))
     }
 
@@ -275,8 +291,16 @@ impl EngineManager {
     }
 
     pub fn read_rust_handle<T>(&self, f: impl FnOnce(&AudioEngineHandle) -> T) -> Option<T> {
-        let state = self.state.lock();
-        state.rust_handle.as_ref().map(f)
+        self.with_optional_rust_handle(|handle| handle.map(f))
+    }
+
+    /// Keep a live command and its saved setting ordered against installation
+    /// of a replacement handle. Callbacks only perform short, nonblocking work.
+    pub(crate) fn with_optional_rust_handle<T>(
+        &self,
+        f: impl FnOnce(Option<&AudioEngineHandle>) -> T,
+    ) -> T {
+        f(self.state.lock().rust_handle.as_ref())
     }
 
     pub fn with_rust_handle_mut<T>(
@@ -292,7 +316,14 @@ impl EngineManager {
     }
 
     pub fn shutdown(&self) -> Result<(), String> {
-        self.runtime().block_on(self.shutdown_async())
+        self.shutdown_if(|_| true).map(|_| ())
+    }
+
+    pub(crate) fn shutdown_if(
+        &self,
+        should_close: impl FnOnce(Option<&AudioEngineHandle>) -> bool,
+    ) -> Result<bool, String> {
+        self.runtime().block_on(self.shutdown_async(should_close))
     }
 
     async fn selection_async(
@@ -318,12 +349,13 @@ impl EngineManager {
         .map_err(|error| format!("Audio capability detection task failed: {}", error))
     }
 
-    async fn ensure_rust_engine_async(
+    async fn ensure_rust_engine_async<T>(
         &self,
         preferred_sample_rate: Option<u32>,
         excluded_strategies: Vec<OutputStrategy>,
         resolved_dsd_mode: Option<DsdOutputMode>,
-    ) -> Result<(), String> {
+        read: impl FnOnce(&AudioEngineHandle) -> T,
+    ) -> Result<T, String> {
         let _gate = self.init_gate.lock().await;
         let selection = self.selection_async(preferred_sample_rate).await?;
 
@@ -418,7 +450,7 @@ impl EngineManager {
 
             if should_reuse {
                 state.current = Some(AudioEngine::Rust);
-                return Ok(());
+                return Ok(read(state.rust_handle.as_ref().unwrap()));
             }
         }
 
@@ -451,38 +483,21 @@ impl EngineManager {
         .map_err(|error| format!("Rust engine initialization task failed: {}", error))??;
 
         let mut state = self.state.lock();
+        crate::state::restore_output_settings(&new_handle)?;
         state.install_rust_handle(new_handle)?;
-        if let Some(volume) =
-            crate::state::take_pending_volume().or_else(|| Some(crate::state::last_volume()))
-        {
-            if let Some(handle) = state.rust_handle.as_ref() {
-                let _ = handle.set_volume(volume);
-            }
-        }
-        if let Some((enabled, duration_secs, curve)) = crate::state::take_pending_crossfade() {
-            if let Some(handle) = state.rust_handle.as_ref() {
-                let _ = handle.set_crossfade(enabled, duration_secs);
-                let _ = handle.set_crossfade_curve(curve);
-            }
-        }
-        if let Some((enabled, preamp_db, specs)) = crate::state::take_pending_equalizer() {
-            if let Some(handle) = state.rust_handle.as_ref() {
-                let _ = handle.set_equalizer(enabled, preamp_db, specs);
-            }
-        }
-        if let Some(level) = crate::state::take_pending_crossfeed() {
-            if let Some(handle) = state.rust_handle.as_ref() {
-                let _ =
-                    handle.set_crossfeed(crate::audio::crossfeed::CrossfeedLevel::from_u8(level));
-            }
-        }
-        Ok(())
+        Ok(read(state.rust_handle.as_ref().unwrap()))
     }
 
-    async fn shutdown_async(&self) -> Result<(), String> {
+    async fn shutdown_async(
+        &self,
+        should_close: impl FnOnce(Option<&AudioEngineHandle>) -> bool,
+    ) -> Result<bool, String> {
         let _gate = self.init_gate.lock().await;
         let previous_handle = {
             let mut state = self.state.lock();
+            if !should_close(state.rust_handle.as_ref()) {
+                return Ok(false);
+            }
             state.current = None;
             state.rust_handle.take()
         };
@@ -496,7 +511,7 @@ impl EngineManager {
         #[cfg(all(feature = "uac2", target_os = "android"))]
         crate::uac2::force_release_usb_session();
 
-        Ok(())
+        Ok(true)
     }
 }
 

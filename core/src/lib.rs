@@ -6,6 +6,7 @@
 
 pub mod audio;
 pub mod logging;
+pub mod playback;
 pub mod state;
 pub mod uac2;
 
