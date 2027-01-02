@@ -7,9 +7,9 @@ use crate::audio::dsd_engine::format::open_dsd_decoder;
 use crate::audio::dsd_engine::DsdDecoderThread;
 use crate::audio::source::{AudioSource, PlaybackRange};
 use crate::audio::wavpack_thread::{wavpack_pcm_sample_rate, WavpackDecoderThread};
+use crate::engine::FlickEngine;
 use crate::playback::error::PlaybackError;
 use crate::playback::negotiation::verify_dsd_engine_rate;
-use crate::state::{current_dsd_output_mode, effective_dsd_output_mode_for_rate_and_channels};
 use log::{info as log_info, warn as log_warn};
 use std::collections::HashMap;
 use std::path::Path;
@@ -311,6 +311,7 @@ fn log_rate_choice(output_sample_rate: u32, file_rate: u32, context: Option<&str
 
 /// Prepare a decoder source for queueing at an already selected engine clock.
 pub fn prepare_decoder_source(
+    engine: &FlickEngine,
     path: &Path,
     planned_dsd_mode: Option<DsdOutputMode>,
     output_sample_rate: u32,
@@ -321,13 +322,15 @@ pub fn prepare_decoder_source(
     let track = ProbedTrack::local(path, range, None)?;
     let mode = if let Some((rate, channels)) = track.dsd() {
         let mode = planned_dsd_mode.unwrap_or_else(|| {
-            effective_dsd_output_mode_for_rate_and_channels(
-                current_dsd_output_mode(),
-                Some(rate),
-                Some(channels),
-            )
+            engine
+                .engine_state()
+                .effective_dsd_output_mode_for_rate_and_channels(
+                    engine.engine_state().current_dsd_output_mode(),
+                    Some(rate),
+                    Some(channels),
+                )
         });
-        verify_dsd_engine_rate(path, mode, output_sample_rate)?;
+        verify_dsd_engine_rate(engine, path, mode, output_sample_rate)?;
         mode
     } else {
         DsdOutputMode::PcmDecimation

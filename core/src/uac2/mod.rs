@@ -107,10 +107,10 @@ pub use android_direct::{
 #[cfg(all(feature = "uac2", target_os = "android"))]
 pub(crate) use android_direct::{
     android_direct_pcm_passthrough, android_direct_playback_format, android_direct_volume_only,
-    capture_usb_idle_resume, forget_usb_idle_resume, has_usb_idle_resume,
-    negotiate_android_direct_output_sample_rate, owns_usb_idle_resume,
-    preview_android_direct_output_sample_rate, set_android_usb_pcm_passthrough,
-    set_android_usb_volume_only, with_live_usb_idle_resume, with_live_usb_reconnect,
+    capture_usb_idle_resume, forget_usb_idle_resume, negotiate_android_direct_output_sample_rate,
+    owns_usb_idle_resume, preview_android_direct_output_sample_rate,
+    set_android_usb_pcm_passthrough, set_android_usb_volume_only, with_live_usb_idle_resume,
+    with_live_usb_reconnect,
 };
 #[cfg(feature = "uac2")]
 pub use audio_format::{

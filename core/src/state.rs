@@ -1,52 +1,40 @@
 //! Engine-owned playback state.
 //!
-//! This module owns the state that previously lived in the Flick Player
-//! Flutter FFI layer: pending playback settings, DSD negotiation context and
-//! the engine manager. The engine reads only from this module; host adapters
-//! write to it through the public functions rather than being a state store
-//! the core reaches back into.
+//! Every explicit [`crate::FlickEngine`] owns one [`EngineState`]. The state
+//! that previously lived in the Flick Player Flutter FFI layer (pending
+//! settings, DSD negotiation context and the USB reconnect target) is stored
+//! here behind that owned object. Host adapters configure or query the engine
+//! handle rather than acting as a process-global state store the core reads
+//! back from.
 
 use crate::audio::crossfader::CrossfadeCurve;
 use crate::audio::crossfeed::CrossfeedLevel;
 use crate::audio::dsd_engine::dsd::{DsdOutputMode, DsdRate};
 use crate::audio::engine::AudioEngineHandle;
 use crate::audio::equalizer::EqBandSpec;
-use crate::audio::manager::EngineManager;
 use crate::audio::strategy::OutputStrategy;
 use log::info as log_info;
-use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Arc;
 
-pub static ENGINE_MANAGER: Lazy<EngineManager> = Lazy::new(EngineManager::new);
-
-static DSD_OUTPUT_MODE: AtomicU8 = AtomicU8::new(3);
-static CURRENT_DSD_TRACK_RATE: AtomicU32 = AtomicU32::new(0);
-static CURRENT_DSD_SOURCE_CHANNELS: AtomicU32 = AtomicU32::new(0);
-static DSD_CONTEXT_GENERATION: AtomicU32 = AtomicU32::new(0);
-static DSD_CONTEXT_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-
-fn lock_dsd_context() -> MutexGuard<'static, ()> {
-    DSD_CONTEXT_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn dsd_mode_to_u8(mode: DsdOutputMode) -> u8 {
+    match mode {
+        DsdOutputMode::PcmDecimation => 0,
+        DsdOutputMode::Dop => 1,
+        DsdOutputMode::Native => 2,
+        DsdOutputMode::Auto => 3,
+    }
 }
 
-static PENDING_VOLUME: AtomicU32 = AtomicU32::new(0);
-const PENDING_VOLUME_NONE: u32 = 0xFFFF_FFFF;
-
-// Mirror of the last volume the host pushed. PENDING_VOLUME is one-shot and is
-// consumed on the first engine recreate, so reopening the stream on a
-// sample-rate change would otherwise drop the new engine to full scale.
-static LAST_VOLUME: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
-
-// While crossfade is enabled the output clock stays pinned to the rate of the
-// track that started playback, so mismatched-rate successors can still be
-// queued and faded; explicit plays still renegotiate to the native rate.
-static CROSSFADE_PINS_OUTPUT_RATE: AtomicBool = AtomicBool::new(false);
-
-static OUTPUT_SETTINGS: Lazy<parking_lot::Mutex<OutputSettings>> =
-    Lazy::new(|| parking_lot::Mutex::new(OutputSettings::default()));
+fn dsd_mode_from_u8(raw: u8) -> DsdOutputMode {
+    match raw {
+        1 => DsdOutputMode::Dop,
+        2 => DsdOutputMode::Native,
+        3 => DsdOutputMode::Auto,
+        _ => DsdOutputMode::PcmDecimation,
+    }
+}
 
 // Keep the latest value even after consuming the one-shot pending update.
 // Every replacement output needs the saved configuration.
@@ -108,9 +96,8 @@ impl OutputSettings {
     }
 }
 
-static LAST_DSD_NATIVE_FAILURE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
-
-#[cfg(any(test, all(target_os = "android", feature = "uac2")))]
+/// Reconnect intent installed by a host for one explicit engine.
+#[cfg_attr(not(all(target_os = "android", feature = "uac2")), allow(dead_code))]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum UsbReconnectTarget {
     Device(String),
@@ -118,14 +105,16 @@ pub(crate) enum UsbReconnectTarget {
     Cancelled(Option<u64>),
 }
 
-#[cfg(any(test, all(target_os = "android", feature = "uac2")))]
+#[cfg_attr(not(all(target_os = "android", feature = "uac2")), allow(dead_code))]
 #[derive(Clone, Default)]
 pub(crate) struct UsbReconnectState {
     pub(crate) target: Option<UsbReconnectTarget>,
     pub(crate) revision: u64,
+    /// Ticket captured by this engine, even when a retry hasn't armed it yet.
+    pub(crate) captured_idle_ticket: Option<u64>,
 }
 
-#[cfg(any(test, all(target_os = "android", feature = "uac2")))]
+#[cfg_attr(not(all(target_os = "android", feature = "uac2")), allow(dead_code))]
 impl UsbReconnectState {
     pub(crate) fn replace(&mut self, target: Option<UsbReconnectTarget>) {
         if self.target.is_some() || target.is_some() {
@@ -147,31 +136,343 @@ impl UsbReconnectState {
             self.replace(None);
         }
     }
-}
 
-// Scoped by a serialized reconnect request. Also covers the second engine
-// negotiation after the decoder discovers the actual rate.
-#[cfg(all(target_os = "android", feature = "uac2"))]
-pub(crate) static USB_RECONNECT_TARGET: Lazy<parking_lot::Mutex<UsbReconnectState>> =
-    Lazy::new(|| parking_lot::Mutex::new(UsbReconnectState::default()));
-
-pub fn current_dsd_output_mode() -> DsdOutputMode {
-    match DSD_OUTPUT_MODE.load(Ordering::Relaxed) {
-        1 => DsdOutputMode::Dop,
-        2 => DsdOutputMode::Native,
-        3 => DsdOutputMode::Auto,
-        _ => DsdOutputMode::PcmDecimation,
+    pub(crate) fn set_device_target(&mut self, device_name: Option<String>, cancel: bool) {
+        if cancel {
+            if self.target.is_some() {
+                self.replace(Some(UsbReconnectTarget::Cancelled(self.idle_ticket())));
+            }
+        } else {
+            self.replace(device_name.map(UsbReconnectTarget::Device));
+        }
     }
 }
 
-pub fn set_dsd_output_mode(mode: DsdOutputMode) {
-    let raw = match mode {
-        DsdOutputMode::PcmDecimation => 0,
-        DsdOutputMode::Dop => 1,
-        DsdOutputMode::Native => 2,
-        DsdOutputMode::Auto => 3,
-    };
-    DSD_OUTPUT_MODE.store(raw, Ordering::Relaxed);
+const PENDING_VOLUME_NONE: u32 = 0xFFFF_FFFF;
+
+/// Mutable state owned by one engine handle.
+///
+/// Keeping this in a normal object (rather than process-global statics) means
+/// two engines cannot leak saved volume, DSD context, pending settings, or USB
+/// reconnect intent into each other.
+pub struct EngineState {
+    dsd_output_mode: AtomicU8,
+    current_dsd_track_rate: AtomicU32,
+    current_dsd_source_channels: AtomicU32,
+    dsd_context_generation: AtomicU32,
+    dsd_context_lock: Mutex<()>,
+    pending_volume: AtomicU32,
+    last_volume: AtomicU32,
+    crossfade_pins_output_rate: AtomicBool,
+    output_settings: Mutex<OutputSettings>,
+    last_dsd_native_failure: Mutex<Option<String>>,
+    dap_bit_perfect_enabled: AtomicBool,
+    tuning_432hz_enabled: AtomicBool,
+    usb_reconnect_target: Mutex<UsbReconnectState>,
+}
+
+impl Default for EngineState {
+    fn default() -> Self {
+        Self {
+            dsd_output_mode: AtomicU8::new(dsd_mode_to_u8(DsdOutputMode::Auto)),
+            current_dsd_track_rate: AtomicU32::new(0),
+            current_dsd_source_channels: AtomicU32::new(0),
+            dsd_context_generation: AtomicU32::new(0),
+            dsd_context_lock: Mutex::new(()),
+            pending_volume: AtomicU32::new(PENDING_VOLUME_NONE),
+            last_volume: AtomicU32::new(1.0f32.to_bits()),
+            crossfade_pins_output_rate: AtomicBool::new(false),
+            output_settings: Mutex::new(OutputSettings::default()),
+            last_dsd_native_failure: Mutex::new(None),
+            dap_bit_perfect_enabled: AtomicBool::new(true),
+            tuning_432hz_enabled: AtomicBool::new(false),
+            usb_reconnect_target: Mutex::new(UsbReconnectState::default()),
+        }
+    }
+}
+
+impl EngineState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn current_dsd_output_mode(&self) -> DsdOutputMode {
+        dsd_mode_from_u8(self.dsd_output_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn set_dsd_output_mode(&self, mode: DsdOutputMode) {
+        self.dsd_output_mode
+            .store(dsd_mode_to_u8(mode), Ordering::Relaxed);
+    }
+
+    pub fn dap_bit_perfect_enabled(&self) -> bool {
+        self.dap_bit_perfect_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_dap_bit_perfect_enabled(&self, enabled: bool) {
+        self.dap_bit_perfect_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn tuning_432hz_enabled(&self) -> bool {
+        self.tuning_432hz_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_tuning_432hz_enabled(&self, enabled: bool) {
+        self.tuning_432hz_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn effective_dsd_output_mode(&self, requested: DsdOutputMode) -> DsdOutputMode {
+        let dsd_rate = self
+            .current_dsd_track_rate()
+            .and_then(DsdRate::from_sample_rate);
+        self.effective_dsd_output_mode_for_rate_and_channels(
+            requested,
+            dsd_rate,
+            self.current_dsd_source_channels(),
+        )
+    }
+
+    pub fn effective_dsd_output_mode_for_rate(
+        &self,
+        requested: DsdOutputMode,
+        dsd_rate: Option<DsdRate>,
+    ) -> DsdOutputMode {
+        self.effective_dsd_output_mode_for_rate_and_channels(requested, dsd_rate, None)
+    }
+
+    pub fn effective_dsd_output_mode_for_rate_and_channels(
+        &self,
+        requested: DsdOutputMode,
+        dsd_rate: Option<DsdRate>,
+        source_channels: Option<u16>,
+    ) -> DsdOutputMode {
+        effective_dsd_output_mode_with_dap(
+            requested,
+            dsd_rate,
+            source_channels,
+            self.dap_bit_perfect_enabled(),
+        )
+    }
+
+    pub fn set_dsd_track_rate(&self, rate: u32) {
+        let _guard = self.dsd_context_lock.lock();
+        self.current_dsd_track_rate.store(rate, Ordering::Relaxed);
+        self.dsd_context_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn last_dsd_native_failure(&self) -> Option<String> {
+        self.last_dsd_native_failure.lock().clone()
+    }
+
+    pub fn clear_dsd_native_failure(&self) {
+        *self.last_dsd_native_failure.lock() = None;
+    }
+
+    pub fn record_dsd_native_failure(&self, error: &str) {
+        let reason = error
+            .strip_prefix("DSD_NATIVE_FALLBACK:")
+            .unwrap_or(error)
+            .to_string();
+        *self.last_dsd_native_failure.lock() = Some(reason);
+    }
+
+    pub fn clear_dsd_track_rate(&self) {
+        let _guard = self.dsd_context_lock.lock();
+        self.clear_dsd_context_locked();
+    }
+
+    fn clear_dsd_context_locked(&self) {
+        self.current_dsd_track_rate.store(0, Ordering::Relaxed);
+        self.current_dsd_source_channels.store(0, Ordering::Relaxed);
+        self.dsd_context_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Retire the DSD negotiation context only if no newer track claimed it.
+    pub fn clear_dsd_context_if_generation(&self, expected: u32) -> bool {
+        let _guard = self.dsd_context_lock.lock();
+        if self.dsd_context_generation.load(Ordering::Acquire) != expected {
+            return false;
+        }
+        self.clear_dsd_context_locked();
+        true
+    }
+
+    /// Context used while selecting an output for a prospective track. Runtime
+    /// metadata on a reused handle is refreshed only after command submission,
+    /// and the generation advances only once the new context is committed.
+    pub(crate) fn stage_dsd_context(&self, track: Option<(u32, u16)>) -> DsdContextChange<'_> {
+        let _guard = self.dsd_context_lock.lock();
+        let (rate, channels) = track.unwrap_or_default();
+        let previous_rate = self.current_dsd_track_rate.swap(rate, Ordering::Relaxed);
+        let previous_channels = self
+            .current_dsd_source_channels
+            .swap(u32::from(channels), Ordering::Relaxed);
+        DsdContextChange {
+            state: self,
+            previous_rate,
+            previous_channels,
+            generation: self.dsd_context_generation.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn dsd_context_generation(&self) -> u32 {
+        self.dsd_context_generation.load(Ordering::Acquire)
+    }
+
+    pub fn current_dsd_track_rate(&self) -> Option<u32> {
+        let rate = self.current_dsd_track_rate.load(Ordering::Relaxed);
+        if rate > 0 {
+            Some(rate)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_dsd_source_channels(&self, channels: u16) {
+        let _guard = self.dsd_context_lock.lock();
+        self.current_dsd_source_channels
+            .store(u32::from(channels), Ordering::Relaxed);
+        self.dsd_context_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn current_dsd_source_channels(&self) -> Option<u16> {
+        match self.current_dsd_source_channels.load(Ordering::Relaxed) {
+            0 => None,
+            channels => u16::try_from(channels).ok(),
+        }
+    }
+
+    pub fn set_pending_volume(&self, volume: f32) {
+        self.last_volume.store(volume.to_bits(), Ordering::Relaxed);
+        self.pending_volume
+            .store(volume.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn take_pending_volume(&self) -> Option<f32> {
+        let bits = self
+            .pending_volume
+            .swap(PENDING_VOLUME_NONE, Ordering::Relaxed);
+        (bits != PENDING_VOLUME_NONE).then(|| f32::from_bits(bits))
+    }
+
+    pub fn last_volume(&self) -> f32 {
+        f32::from_bits(self.last_volume.load(Ordering::Relaxed))
+    }
+
+    pub fn set_pending_crossfade(&self, enabled: bool, duration_secs: f32) {
+        self.output_settings
+            .lock()
+            .crossfade
+            .set((enabled, duration_secs));
+    }
+
+    pub fn set_pending_crossfade_curve(&self, curve: CrossfadeCurve) {
+        self.output_settings.lock().crossfade_curve.set(curve);
+    }
+
+    pub fn take_pending_crossfade(&self) -> Option<(bool, f32, CrossfadeCurve)> {
+        let mut settings = self.output_settings.lock();
+        let (enabled, duration_secs) = settings.crossfade.take_pending()?;
+        let curve = settings
+            .crossfade_curve
+            .take_pending()
+            .unwrap_or(CrossfadeCurve::EqualPower);
+        Some((enabled, duration_secs, curve))
+    }
+
+    pub fn set_pending_equalizer(&self, enabled: bool, preamp_db: f32, specs: Vec<EqBandSpec>) {
+        self.output_settings
+            .lock()
+            .equalizer
+            .set((enabled, preamp_db, specs));
+    }
+
+    pub fn take_pending_equalizer(&self) -> Option<(bool, f32, Vec<EqBandSpec>)> {
+        self.output_settings.lock().equalizer.take_pending()
+    }
+
+    pub fn set_pending_crossfeed(&self, level: u8) {
+        self.output_settings.lock().crossfeed.set(level);
+    }
+
+    pub fn take_pending_crossfeed(&self) -> Option<u8> {
+        self.output_settings.lock().crossfeed.take_pending()
+    }
+
+    pub(crate) fn restore_output_settings(&self, handle: &AudioEngineHandle) -> Result<(), String> {
+        handle.set_volume(
+            self.take_pending_volume()
+                .unwrap_or_else(|| self.last_volume()),
+        )?;
+        let mut settings = self.output_settings.lock();
+        settings.reapply(handle)?;
+        if let Some((enabled, _)) = settings.crossfade.value {
+            self.set_crossfade_pins_output_rate(enabled);
+        }
+        Ok(())
+    }
+
+    pub fn crossfade_pins_output_rate(&self) -> bool {
+        self.crossfade_pins_output_rate.load(Ordering::Relaxed)
+    }
+
+    pub fn set_crossfade_pins_output_rate(&self, enabled: bool) {
+        self.crossfade_pins_output_rate
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn usb_reconnect_snapshot(&self) -> UsbReconnectState {
+        self.usb_reconnect_target.lock().clone()
+    }
+
+    #[cfg_attr(not(all(target_os = "android", feature = "uac2")), allow(dead_code))]
+    pub(crate) fn with_usb_reconnect_target<T>(
+        &self,
+        f: impl FnOnce(&mut UsbReconnectState) -> T,
+    ) -> T {
+        f(&mut self.usb_reconnect_target.lock())
+    }
+
+    pub(crate) fn armed_usb_idle_resume(&self) -> Option<u64> {
+        self.usb_reconnect_target.lock().idle_ticket()
+    }
+}
+
+pub(crate) struct DsdContextChange<'a> {
+    state: &'a EngineState,
+    previous_rate: u32,
+    previous_channels: u32,
+    generation: u32,
+}
+
+impl DsdContextChange<'_> {
+    pub(crate) fn commit(self) {
+        let _guard = self.state.dsd_context_lock.lock();
+        if self.state.dsd_context_generation.load(Ordering::Acquire) == self.generation {
+            self.state
+                .dsd_context_generation
+                .fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Return true when the negotiated context was cleared so the caller can
+    /// retire the corresponding runtime metadata on a replacement output.
+    pub(crate) fn rollback(self, previous_output_retained: bool) -> bool {
+        if !previous_output_retained {
+            return self.state.clear_dsd_context_if_generation(self.generation);
+        }
+        let _guard = self.state.dsd_context_lock.lock();
+        if self.state.dsd_context_generation.load(Ordering::Acquire) == self.generation {
+            self.state
+                .current_dsd_track_rate
+                .store(self.previous_rate, Ordering::Relaxed);
+            self.state
+                .current_dsd_source_channels
+                .store(self.previous_channels, Ordering::Relaxed);
+        }
+        false
+    }
 }
 
 /// Label for the user's DSD preference, distinct from the delivered mode.
@@ -234,43 +535,25 @@ pub(crate) fn dsd_delivery_fallback_reason(
     }
 }
 
-pub fn effective_dsd_output_mode(requested: DsdOutputMode) -> DsdOutputMode {
-    let dsd_rate = current_dsd_track_rate().and_then(DsdRate::from_sample_rate);
-    effective_dsd_output_mode_for_rate_and_channels(
-        requested,
-        dsd_rate,
-        current_dsd_source_channels(),
-    )
-}
-
-pub fn effective_dsd_output_mode_for_rate(
-    requested: DsdOutputMode,
-    dsd_rate: Option<DsdRate>,
-) -> DsdOutputMode {
-    effective_dsd_output_mode_for_rate_and_channels(requested, dsd_rate, None)
-}
-
-#[cfg(all(feature = "uac2", target_os = "android"))]
-fn usb_dsd_output_mode_for_channels(
-    requested: DsdOutputMode,
-    usb_native_capable: bool,
-    source_channels: Option<u16>,
-) -> DsdOutputMode {
-    let multichannel = source_channels.is_some_and(|channels| channels > 2);
-    match requested {
-        DsdOutputMode::PcmDecimation => DsdOutputMode::PcmDecimation,
-        DsdOutputMode::Dop => DsdOutputMode::Dop,
-        DsdOutputMode::Auto if multichannel => DsdOutputMode::PcmDecimation,
-        DsdOutputMode::Native | DsdOutputMode::Auto if usb_native_capable => DsdOutputMode::Native,
-        _ => DsdOutputMode::Dop,
-    }
-}
-
+/// Pure DSD policy helper retained for callers that only have the track format.
+/// Engines use [`EngineState::effective_dsd_output_mode`] so the configured
+/// DAP bit-perfect mode is honoured on Android.
 pub fn effective_dsd_output_mode_for_rate_and_channels(
     requested: DsdOutputMode,
     dsd_rate: Option<DsdRate>,
     source_channels: Option<u16>,
 ) -> DsdOutputMode {
+    effective_dsd_output_mode_with_dap(requested, dsd_rate, source_channels, true)
+}
+
+fn effective_dsd_output_mode_with_dap(
+    requested: DsdOutputMode,
+    dsd_rate: Option<DsdRate>,
+    source_channels: Option<u16>,
+    dap_bit_perfect_enabled: bool,
+) -> DsdOutputMode {
+    #[cfg(not(target_os = "android"))]
+    let _ = dap_bit_perfect_enabled;
     let is_dsd256_plus = dsd_rate.is_some_and(|r| {
         matches!(
             r,
@@ -375,7 +658,7 @@ pub fn effective_dsd_output_mode_for_rate_and_channels(
             let profile = crate::audio::device::current_device_profile();
             let is_dap = profile.as_ref().is_some_and(|p| p.is_dap());
             if is_dap {
-                if ENGINE_MANAGER.get_dap_bit_perfect_enabled() {
+                if dap_bit_perfect_enabled {
                     log_info!(
                         "[AUDIO] Auto DSD: device is DAP with bit-perfect mode; \
                          attempting DoP"
@@ -406,7 +689,7 @@ pub fn effective_dsd_output_mode_for_rate_and_channels(
     }
 
     #[cfg(target_os = "android")]
-    if !(ENGINE_MANAGER.get_dap_bit_perfect_enabled()
+    if !(dap_bit_perfect_enabled
         && crate::audio::device::current_device_profile().is_some_and(|p| p.is_dap()))
     {
         log_info!(
@@ -423,263 +706,60 @@ pub fn effective_dsd_output_mode_for_rate_and_channels(
     DsdOutputMode::Dop
 }
 
-pub fn set_dsd_track_rate(rate: u32) {
-    let _guard = lock_dsd_context();
-    CURRENT_DSD_TRACK_RATE.store(rate, Ordering::Relaxed);
-    DSD_CONTEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
-}
-
-pub fn last_dsd_native_failure() -> Option<String> {
-    LAST_DSD_NATIVE_FAILURE
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-}
-
-pub fn clear_dsd_native_failure() {
-    if let Ok(mut guard) = LAST_DSD_NATIVE_FAILURE.lock() {
-        *guard = None;
+#[cfg(all(feature = "uac2", target_os = "android"))]
+fn usb_dsd_output_mode_for_channels(
+    requested: DsdOutputMode,
+    usb_native_capable: bool,
+    source_channels: Option<u16>,
+) -> DsdOutputMode {
+    let multichannel = source_channels.is_some_and(|channels| channels > 2);
+    match requested {
+        DsdOutputMode::PcmDecimation => DsdOutputMode::PcmDecimation,
+        DsdOutputMode::Dop => DsdOutputMode::Dop,
+        DsdOutputMode::Auto if multichannel => DsdOutputMode::PcmDecimation,
+        DsdOutputMode::Native | DsdOutputMode::Auto if usb_native_capable => DsdOutputMode::Native,
+        _ => DsdOutputMode::Dop,
     }
 }
 
-pub fn record_dsd_native_failure(error: &str) {
-    let reason = error
-        .strip_prefix("DSD_NATIVE_FALLBACK:")
-        .unwrap_or(error)
-        .to_string();
-    if let Ok(mut guard) = LAST_DSD_NATIVE_FAILURE.lock() {
-        *guard = Some(reason);
-    }
-}
-
-pub fn clear_dsd_track_rate() {
-    let _guard = lock_dsd_context();
-    clear_dsd_context_locked();
-    clear_engine_dsd_metadata();
-}
-
-fn clear_engine_dsd_metadata() {
-    let _ = ENGINE_MANAGER.with_rust_handle_mut(|handle| {
-        handle.set_dsd_runtime_context(None, None, None);
-        Ok(())
-    });
-}
-
-fn clear_dsd_context_locked() {
-    CURRENT_DSD_TRACK_RATE.store(0, Ordering::Relaxed);
-    CURRENT_DSD_SOURCE_CHANNELS.store(0, Ordering::Relaxed);
-    DSD_CONTEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
-}
-
-/// Retire the DSD negotiation context only if no newer track claimed it.
-pub fn clear_dsd_context_if_generation(expected: u32) -> bool {
-    let _guard = lock_dsd_context();
-    if DSD_CONTEXT_GENERATION.load(Ordering::Acquire) != expected {
-        return false;
-    }
-    clear_dsd_context_locked();
-    clear_engine_dsd_metadata();
-    true
-}
-
-/// Context used while selecting an output for a prospective track. Runtime
-/// metadata on a reused handle is refreshed only after command submission,
-/// and the generation advances only once the new context is committed.
-pub(crate) struct DsdContextChange {
-    previous_rate: u32,
-    previous_channels: u32,
-    generation: u32,
-}
-
-pub(crate) fn stage_dsd_context(track: Option<(u32, u16)>) -> DsdContextChange {
-    let _guard = lock_dsd_context();
-    let (rate, channels) = track.unwrap_or_default();
-    let previous_rate = CURRENT_DSD_TRACK_RATE.swap(rate, Ordering::Relaxed);
-    let previous_channels =
-        CURRENT_DSD_SOURCE_CHANNELS.swap(u32::from(channels), Ordering::Relaxed);
-    DsdContextChange {
-        previous_rate,
-        previous_channels,
-        generation: DSD_CONTEXT_GENERATION.load(Ordering::Acquire),
-    }
-}
-
-impl DsdContextChange {
-    pub(crate) fn commit(self) {
-        let _guard = lock_dsd_context();
-        if DSD_CONTEXT_GENERATION.load(Ordering::Acquire) == self.generation {
-            DSD_CONTEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    pub(crate) fn rollback(self, previous_output_retained: bool) {
-        if !previous_output_retained {
-            clear_dsd_context_if_generation(self.generation);
-            return;
-        }
-        let _guard = lock_dsd_context();
-        if DSD_CONTEXT_GENERATION.load(Ordering::Acquire) == self.generation {
-            CURRENT_DSD_TRACK_RATE.store(self.previous_rate, Ordering::Relaxed);
-            CURRENT_DSD_SOURCE_CHANNELS.store(self.previous_channels, Ordering::Relaxed);
-        }
-    }
-}
-
-pub fn dsd_context_generation() -> u32 {
-    DSD_CONTEXT_GENERATION.load(Ordering::Acquire)
-}
-
-pub fn current_dsd_track_rate() -> Option<u32> {
-    let rate = CURRENT_DSD_TRACK_RATE.load(Ordering::Relaxed);
-    if rate > 0 {
-        Some(rate)
-    } else {
-        None
-    }
-}
-
-pub fn set_dsd_source_channels(channels: u16) {
-    let _guard = lock_dsd_context();
-    CURRENT_DSD_SOURCE_CHANNELS.store(u32::from(channels), Ordering::Relaxed);
-    DSD_CONTEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
-}
-
-pub fn current_dsd_source_channels() -> Option<u16> {
-    match CURRENT_DSD_SOURCE_CHANNELS.load(Ordering::Relaxed) {
-        0 => None,
-        channels => u16::try_from(channels).ok(),
-    }
-}
-
-pub fn set_pending_volume(volume: f32) {
-    LAST_VOLUME.store(volume.to_bits(), Ordering::Relaxed);
-    PENDING_VOLUME.store(volume.to_bits(), Ordering::Relaxed);
-}
-
-pub fn take_pending_volume() -> Option<f32> {
-    let bits = PENDING_VOLUME.swap(PENDING_VOLUME_NONE, Ordering::Relaxed);
-    (bits != PENDING_VOLUME_NONE).then(|| f32::from_bits(bits))
-}
-
-pub fn last_volume() -> f32 {
-    f32::from_bits(LAST_VOLUME.load(Ordering::Relaxed))
-}
-
-pub fn set_pending_crossfade(enabled: bool, duration_secs: f32) {
-    OUTPUT_SETTINGS
-        .lock()
-        .crossfade
-        .set((enabled, duration_secs));
-}
-
-pub fn set_pending_crossfade_curve(curve: CrossfadeCurve) {
-    OUTPUT_SETTINGS.lock().crossfade_curve.set(curve);
-}
-
-pub fn take_pending_crossfade() -> Option<(bool, f32, CrossfadeCurve)> {
-    let mut settings = OUTPUT_SETTINGS.lock();
-    let (enabled, duration_secs) = settings.crossfade.take_pending()?;
-    let curve = settings
-        .crossfade_curve
-        .take_pending()
-        .unwrap_or(CrossfadeCurve::EqualPower);
-    Some((enabled, duration_secs, curve))
-}
-
-pub fn set_pending_equalizer(enabled: bool, preamp_db: f32, specs: Vec<EqBandSpec>) {
-    OUTPUT_SETTINGS
-        .lock()
-        .equalizer
-        .set((enabled, preamp_db, specs));
-}
-
-pub fn take_pending_equalizer() -> Option<(bool, f32, Vec<EqBandSpec>)> {
-    OUTPUT_SETTINGS.lock().equalizer.take_pending()
-}
-
-pub fn set_pending_crossfeed(level: u8) {
-    OUTPUT_SETTINGS.lock().crossfeed.set(level);
-}
-
-pub fn take_pending_crossfeed() -> Option<u8> {
-    OUTPUT_SETTINGS.lock().crossfeed.take_pending()
-}
-
-pub(crate) fn restore_output_settings(handle: &AudioEngineHandle) -> Result<(), String> {
-    handle.set_volume(take_pending_volume().unwrap_or_else(last_volume))?;
-    let mut settings = OUTPUT_SETTINGS.lock();
-    settings.reapply(handle)?;
-    if let Some((enabled, _)) = settings.crossfade.value {
-        set_crossfade_pins_output_rate(enabled);
-    }
-    Ok(())
-}
-
-pub fn crossfade_pins_output_rate() -> bool {
-    CROSSFADE_PINS_OUTPUT_RATE.load(Ordering::Relaxed)
-}
-
-pub fn set_crossfade_pins_output_rate(enabled: bool) {
-    CROSSFADE_PINS_OUTPUT_RATE.store(enabled, Ordering::Relaxed);
-}
-
-#[cfg(all(target_os = "android", feature = "uac2"))]
-pub fn set_android_usb_reconnect_target(device_name: Option<String>, cancel: bool) {
-    let mut target = USB_RECONNECT_TARGET.lock();
-    if cancel {
-        if target.target.is_some() {
-            let idle = target.idle_ticket();
-            target.replace(Some(UsbReconnectTarget::Cancelled(idle)));
-        }
-    } else {
-        target.replace(device_name.map(UsbReconnectTarget::Device));
-    }
-}
-
-#[cfg(all(target_os = "android", feature = "uac2"))]
-pub fn armed_usb_idle_resume() -> Option<u64> {
-    USB_RECONNECT_TARGET.lock().idle_ticket()
-}
-
-#[cfg(not(all(target_os = "android", feature = "uac2")))]
-pub fn armed_usb_idle_resume() -> Option<u64> {
-    None
+/// Convenience constructor for code that needs the shared state behind an
+/// explicit handle. The state is not a process singleton.
+pub fn new_engine_state() -> Arc<EngineState> {
+    Arc::new(EngineState::default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn pending_crossfade_round_trip() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        set_pending_crossfade(true, 2.5);
-        set_pending_crossfade_curve(CrossfadeCurve::Linear);
+        let state = EngineState::new();
+        state.set_pending_crossfade(true, 2.5);
+        state.set_pending_crossfade_curve(CrossfadeCurve::Linear);
         assert_eq!(
-            take_pending_crossfade(),
+            state.take_pending_crossfade(),
             Some((true, 2.5, CrossfadeCurve::Linear))
         );
-        assert_eq!(take_pending_crossfade(), None);
+        assert_eq!(state.take_pending_crossfade(), None);
     }
 
     #[test]
     fn pending_equalizer_round_trip() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let state = EngineState::new();
         let specs = vec![EqBandSpec {
             band_type: crate::audio::equalizer::EqBandType::Peaking,
             freq_hz: 1000.0,
             gain_db: 3.0,
             q: 1.2,
         }];
-        set_pending_equalizer(true, -1.0, specs);
-        let (enabled, preamp_db, bands) = take_pending_equalizer().expect("pending eq");
+        state.set_pending_equalizer(true, -1.0, specs);
+        let (enabled, preamp_db, bands) = state.take_pending_equalizer().expect("pending eq");
         assert!(enabled);
         assert_eq!(preamp_db, -1.0);
         assert_eq!(bands.len(), 1);
         assert_eq!(bands[0].freq_hz, 1000.0);
-        assert!(take_pending_equalizer().is_none());
+        assert!(state.take_pending_equalizer().is_none());
     }
 
     #[test]
@@ -737,11 +817,11 @@ mod tests {
 
     #[test]
     fn pending_volume_consumes_once_and_preserves_last_value() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        set_pending_volume(0.25);
-        assert_eq!(take_pending_volume(), Some(0.25));
-        assert_eq!(take_pending_volume(), None);
-        assert_eq!(last_volume(), 0.25);
+        let state = EngineState::new();
+        state.set_pending_volume(0.25);
+        assert_eq!(state.take_pending_volume(), Some(0.25));
+        assert_eq!(state.take_pending_volume(), None);
+        assert_eq!(state.last_volume(), 0.25);
     }
 
     #[test]
@@ -750,5 +830,24 @@ mod tests {
         assert_eq!(dsd_output_mode_label(DsdOutputMode::Dop), "dop");
         assert_eq!(dsd_output_mode_label(DsdOutputMode::Native), "native");
         assert_eq!(dsd_output_mode_label(DsdOutputMode::Auto), "auto");
+    }
+
+    #[test]
+    fn two_engine_states_do_not_share_saved_settings_or_dsd_context() {
+        let first = EngineState::new();
+        let second = EngineState::new();
+        first.set_volume_pending_for_test(0.25);
+        first.set_dsd_output_mode(DsdOutputMode::Native);
+        first.set_dsd_track_rate(2_822_400);
+
+        assert_eq!(second.last_volume(), 1.0);
+        assert_eq!(second.current_dsd_output_mode(), DsdOutputMode::Auto);
+        assert_eq!(second.current_dsd_track_rate(), None);
+    }
+
+    impl EngineState {
+        fn set_volume_pending_for_test(&self, volume: f32) {
+            self.set_pending_volume(volume);
+        }
     }
 }

@@ -13,10 +13,7 @@ pub mod preparation;
 pub mod queue;
 pub mod usb_resume;
 
-// Serialize output transitions that use the shared negotiation state. Source
-// probes and waits for command acknowledgments run outside this lock.
-static OUTPUT_TRANSITION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
+pub use crate::engine::{EngineConfig, FlickEngine};
 pub use controller::{PlaybackController, COMMAND_ACK_TIMEOUT};
 pub use diagnostics::{FidelitySnapshot, FidelityStatus, PlaybackDiagnostics, SourceDiagnostics};
 pub use error::PlaybackError;

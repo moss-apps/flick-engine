@@ -29,6 +29,12 @@ pub enum PlaybackError {
     CommandTimeout(String),
     #[error("audio engine is not initialized")]
     EngineNotInitialized,
+    #[error("an engine is already active in this process")]
+    EngineAlreadyActive,
+    #[error("audio engine handle has been released")]
+    EngineReleased,
+    #[error("invalid engine configuration: {0}")]
+    InvalidConfiguration(String),
     #[error("internal playback error: {0}")]
     Internal(String),
 }

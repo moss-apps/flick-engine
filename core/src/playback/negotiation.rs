@@ -9,13 +9,9 @@ use crate::audio::dsd_engine::dsd::{resolve_dsd_pcm_sample_rate, DsdOutputMode, 
 use crate::audio::engine::{AudioEngineHandle, AudioOutputRuntimeState};
 use crate::audio::source::SourceInfo;
 use crate::audio::strategy::OutputStrategy;
+use crate::engine::FlickEngine;
 use crate::playback::error::PlaybackError;
-use crate::playback::OUTPUT_TRANSITION;
-use crate::state::{
-    clear_dsd_native_failure, current_dsd_output_mode,
-    effective_dsd_output_mode_for_rate_and_channels, record_dsd_native_failure, stage_dsd_context,
-    DopFallback, ENGINE_MANAGER,
-};
+use crate::state::DopFallback;
 use log::info as log_info;
 use std::path::Path;
 use std::sync::{atomic::AtomicBool, Arc};
@@ -35,6 +31,7 @@ pub(crate) struct PlaybackOutput {
     pub(crate) mode: DsdOutputMode,
     pub(crate) runtime: AudioOutputRuntimeState,
     delivery: Option<DsdDelivery>,
+    requested_pcm_rate: Option<u32>,
 }
 
 impl PlaybackOutput {
@@ -46,6 +43,7 @@ impl PlaybackOutput {
             mode: handle.dsd_output_mode(),
             runtime: handle.output_runtime().clone(),
             delivery: None,
+            requested_pcm_rate: None,
         }
     }
 
@@ -78,7 +76,10 @@ impl PlaybackOutput {
         Ok(())
     }
 
-    pub(crate) fn apply_dsd_metadata(&self, handle: &mut AudioEngineHandle) {
+    pub(crate) fn apply_track_metadata(&self, handle: &mut AudioEngineHandle) {
+        if let Some(rate) = self.requested_pcm_rate {
+            handle.report_pcm_requested_rate(rate);
+        }
         match &self.delivery {
             Some(dsd) => {
                 handle.set_dsd_runtime_context(
@@ -92,74 +93,123 @@ impl PlaybackOutput {
     }
 }
 
-pub(crate) fn read_audio_engine<T>(f: impl FnOnce(&AudioEngineHandle) -> T) -> Option<T> {
-    ENGINE_MANAGER.read_rust_handle(f)
+pub(crate) fn read_audio_engine<T>(
+    engine: &FlickEngine,
+    f: impl FnOnce(&AudioEngineHandle) -> T,
+) -> Option<T> {
+    engine.manager().with_optional_rust_handle(|handle| {
+        engine.ensure_active().ok()?;
+        handle.map(f)
+    })
 }
 
 pub(crate) fn with_audio_engine<T>(
+    engine: &FlickEngine,
     f: impl FnOnce(&AudioEngineHandle) -> Result<T, String>,
 ) -> Result<T, PlaybackError> {
-    ENGINE_MANAGER
-        .with_rust_handle(f)
-        .map_err(|error| PlaybackError::from_engine_message("audio engine", error))
+    engine.manager().with_optional_rust_handle(|handle| {
+        engine.ensure_active()?;
+        f(handle.ok_or(PlaybackError::EngineNotInitialized)?)
+            .map_err(|error| PlaybackError::from_engine_message("audio engine", error))
+    })
 }
 
 /// Ensure a PCM/no-DSD engine is initialized at the preferred rate.
-pub fn ensure_audio_engine(preferred_sample_rate: Option<u32>) -> Result<(), PlaybackError> {
-    ENGINE_MANAGER
+pub fn ensure_audio_engine(
+    engine: &FlickEngine,
+    preferred_sample_rate: Option<u32>,
+) -> Result<(), PlaybackError> {
+    let _transition = engine.lock_transition()?;
+    engine.claim_output()?;
+    let preferred_sample_rate = preferred_sample_rate.or(engine.config().preferred_sample_rate);
+    engine
+        .manager()
         .ensure_rust_engine(preferred_sample_rate, vec![], None)
         .map_err(|error| PlaybackError::from_engine_message("audio engine initialization", error))
 }
 
 pub fn ensure_dsd_audio_engine(
+    engine: &FlickEngine,
     preferred_sample_rate: Option<u32>,
     excluded: Vec<OutputStrategy>,
     dsd_mode: DsdOutputMode,
 ) -> Result<(), PlaybackError> {
-    ENGINE_MANAGER
+    let _transition = engine.lock_transition()?;
+    engine.claim_output()?;
+    engine
+        .manager()
         .ensure_rust_engine(preferred_sample_rate, excluded, Some(dsd_mode))
         .map_err(PlaybackError::from_negotiation)
 }
 
 pub(crate) fn configure_pcm_output(
+    engine: &FlickEngine,
     source_rate: Option<u32>,
 ) -> Result<PlaybackOutput, PlaybackError> {
-    let preferred = resolve_track_playback_output_sample_rate(source_rate, true)?;
-    ENGINE_MANAGER
-        .ensure_rust_engine_and_read(preferred, vec![], None, PlaybackOutput::snapshot)
+    engine.claim_output()?;
+    let requested = pcm_track_requested_rate(engine, source_rate);
+    let preferred = resolve_track_playback_output_sample_rate_raw(engine, requested, true)
+        .map_err(PlaybackError::from_negotiation)?;
+    engine
+        .manager()
+        .ensure_rust_engine_and_read(preferred, vec![], None, |handle| {
+            let mut output = PlaybackOutput::snapshot(handle);
+            output.requested_pcm_rate = requested.or(preferred);
+            output
+        })
         .map_err(PlaybackError::from_negotiation)
+}
+
+/// Clear the runtime portion of a retired DSD context while holding the
+/// engine's transition lock.
+pub(crate) fn clear_dsd_runtime(engine: &FlickEngine) {
+    let _ = engine.manager().with_rust_handle_mut(|handle| {
+        handle.set_dsd_runtime_context(None, None, None);
+        Ok(())
+    });
 }
 
 /// Stage the config read by output creation. If preparation or submission
 /// fails on a reused engine, its active track retains its previous context.
-/// The caller holds OUTPUT_TRANSITION through negotiation and submission.
+/// The caller holds the transition lock through negotiation and submission.
 pub(crate) fn with_track_context<T>(
+    engine: &FlickEngine,
     dsd: Option<(DsdRate, u16)>,
     prepare_and_submit: impl FnOnce() -> Result<T, PlaybackError>,
 ) -> Result<T, PlaybackError> {
-    let previous = read_audio_engine(AudioEngineHandle::instance_token);
-    let change = stage_dsd_context(dsd.map(|(rate, channels)| (rate.sample_rate(), channels)));
+    let previous = read_audio_engine(engine, AudioEngineHandle::instance_token);
+    let change = engine
+        .engine_state()
+        .stage_dsd_context(dsd.map(|(rate, channels)| (rate.sample_rate(), channels)));
     let result = prepare_and_submit();
     if result.is_ok() {
         change.commit();
     } else {
         let retained = previous.is_some_and(|previous| {
-            read_audio_engine(|handle| handle.matches_instance(&previous)).unwrap_or(false)
+            read_audio_engine(engine, |handle| handle.matches_instance(&previous)).unwrap_or(false)
         });
-        change.rollback(retained);
+        if change.rollback(retained) {
+            clear_dsd_runtime(engine);
+        }
     }
     result
 }
 
 fn resolve_pcm_output_sample_rate_raw(
+    engine: &FlickEngine,
     preferred_sample_rate: Option<u32>,
     negotiate_wire: bool,
 ) -> Result<Option<u32>, String> {
     #[cfg(all(feature = "uac2", target_os = "android"))]
     {
         use crate::uac2::DirectUsbFormatRequest::Pcm;
+        let idle_ticket = engine.engine_state().armed_usb_idle_resume();
         return if negotiate_wire {
-            crate::uac2::negotiate_android_direct_output_sample_rate(Pcm, preferred_sample_rate)
+            crate::uac2::negotiate_android_direct_output_sample_rate(
+                Pcm,
+                preferred_sample_rate,
+                idle_ticket,
+            )
         } else {
             Ok(crate::uac2::preview_android_direct_output_sample_rate(
                 Pcm,
@@ -170,42 +220,63 @@ fn resolve_pcm_output_sample_rate_raw(
 
     #[cfg(not(all(feature = "uac2", target_os = "android")))]
     {
-        let _ = negotiate_wire;
+        let _ = (engine, negotiate_wire);
         Ok(preferred_sample_rate)
     }
 }
 
 pub fn resolve_pcm_output_sample_rate(
+    engine: &FlickEngine,
     preferred_sample_rate: Option<u32>,
     negotiate_wire: bool,
 ) -> Result<Option<u32>, PlaybackError> {
-    resolve_pcm_output_sample_rate_raw(preferred_sample_rate, negotiate_wire)
+    let _transition = lock_wire_negotiation(engine, negotiate_wire)?;
+    resolve_pcm_output_sample_rate_raw(engine, preferred_sample_rate, negotiate_wire)
         .map_err(PlaybackError::from_negotiation)
 }
 
+fn lock_wire_negotiation(
+    engine: &FlickEngine,
+    negotiate_wire: bool,
+) -> Result<Option<parking_lot::MutexGuard<'_, ()>>, PlaybackError> {
+    if negotiate_wire {
+        let guard = engine.lock_transition()?;
+        engine.claim_output()?;
+        Ok(Some(guard))
+    } else {
+        engine.ensure_active()?;
+        Ok(None)
+    }
+}
+
+fn pcm_track_requested_rate(engine: &FlickEngine, source_rate: Option<u32>) -> Option<u32> {
+    // Lying container headers (1 Hz ALAC stsd) must not become output configs.
+    engine
+        .config()
+        .preferred_sample_rate
+        .or_else(|| source_rate.filter(|rate| crate::audio::decoder::plausible_sample_rate(*rate)))
+}
+
 fn resolve_track_playback_output_sample_rate_raw(
+    engine: &FlickEngine,
     preferred_sample_rate: Option<u32>,
     negotiate_wire: bool,
 ) -> Result<Option<u32>, String> {
-    // Lying container headers (1 Hz ALAC stsd) must not become output configs.
-    let preferred_sample_rate =
-        preferred_sample_rate.filter(|rate| crate::audio::decoder::plausible_sample_rate(*rate));
-
     #[cfg(target_os = "android")]
     {
-        let route_type = ENGINE_MANAGER.capability_route_type();
+        let route_type = engine.manager().capability_route_type();
         #[cfg(feature = "uac2")]
         let usb_direct_active = crate::uac2::android_direct_usb_enabled();
         #[cfg(not(feature = "uac2"))]
         let usb_direct_active = false;
-        let should_preserve_existing_rate = !ENGINE_MANAGER.is_high_res_mode_enabled()
-            && !ENGINE_MANAGER.get_dap_bit_perfect_enabled()
+        let should_preserve_existing_rate = !engine.manager().is_high_res_mode_enabled()
+            && !engine.manager().get_dap_bit_perfect_enabled()
             && matches!(route_type.as_str(), "unknown" | "internal" | "wired")
             && crate::audio::device::current_device_profile()
                 .is_some_and(|profile| profile.is_dap())
             && !usb_direct_active;
         if let Some(existing_rate) = should_preserve_existing_rate
-            .then(|| read_audio_engine(|handle| handle.sample_rate()))
+            .then(|| read_audio_engine(engine, |handle| handle.sample_rate()))
             .flatten()
             .filter(|rate| crate::audio::decoder::plausible_sample_rate(*rate))
         {
@@ -213,20 +284,27 @@ fn resolve_track_playback_output_sample_rate_raw(
         }
     }
 
-    resolve_pcm_output_sample_rate_raw(preferred_sample_rate, negotiate_wire)
+    resolve_pcm_output_sample_rate_raw(engine, preferred_sample_rate, negotiate_wire)
 }
 
 pub fn resolve_track_playback_output_sample_rate(
-    preferred_sample_rate: Option<u32>,
+    engine: &FlickEngine,
+    source_rate: Option<u32>,
     negotiate_wire: bool,
 ) -> Result<Option<u32>, PlaybackError> {
-    resolve_track_playback_output_sample_rate_raw(preferred_sample_rate, negotiate_wire)
-        .map_err(PlaybackError::from_negotiation)
+    let _transition = lock_wire_negotiation(engine, negotiate_wire)?;
+    resolve_track_playback_output_sample_rate_raw(
+        engine,
+        pcm_track_requested_rate(engine, source_rate),
+        negotiate_wire,
+    )
+    .map_err(PlaybackError::from_negotiation)
 }
 
 /// Resolve the wire format for an incoming DSD track. Raw DSD owns its
 /// carrier clock; only decimated PCM can use the selected PCM output format.
 fn resolve_dsd_engine_sample_rate_raw(
+    engine: &FlickEngine,
     dsd_rate: DsdRate,
     source_channels: u16,
     effective_mode: DsdOutputMode,
@@ -280,7 +358,12 @@ fn resolve_dsd_engine_sample_rate_raw(
                 }
                 let request = DirectUsbFormatRequest::Dsd(format);
                 return if negotiate_wire {
-                    crate::uac2::negotiate_android_direct_output_sample_rate(request, Some(rate))
+                    let idle_ticket = engine.engine_state().armed_usb_idle_resume();
+                    crate::uac2::negotiate_android_direct_output_sample_rate(
+                        request,
+                        Some(rate),
+                        idle_ticket,
+                    )
                 } else {
                     Ok(crate::uac2::preview_android_direct_output_sample_rate(
                         request,
@@ -289,10 +372,10 @@ fn resolve_dsd_engine_sample_rate_raw(
                 };
             }
         }
-        let _ = (source_channels, negotiate_wire);
+        let _ = (engine, source_channels, negotiate_wire);
         return Ok(Some(rate));
     }
-    let existing_rate = read_audio_engine(|handle| handle.sample_rate()).unwrap_or(0);
+    let existing_rate = read_audio_engine(engine, |handle| handle.sample_rate()).unwrap_or(0);
     let target = resolve_dsd_pcm_sample_rate(dsd_rate, existing_rate);
     log_info!(
         "[AUDIO] DSD PCM decimation: dsd_rate={} Hz, existing_engine={} Hz -> target={} Hz",
@@ -300,17 +383,25 @@ fn resolve_dsd_engine_sample_rate_raw(
         existing_rate,
         target
     );
-    resolve_pcm_output_sample_rate_raw(Some(target), negotiate_wire)
+    resolve_pcm_output_sample_rate_raw(engine, Some(target), negotiate_wire)
 }
 
 pub fn resolve_dsd_engine_sample_rate(
+    engine: &FlickEngine,
     dsd_rate: DsdRate,
     source_channels: u16,
     effective_mode: DsdOutputMode,
     negotiate_wire: bool,
 ) -> Result<Option<u32>, PlaybackError> {
-    resolve_dsd_engine_sample_rate_raw(dsd_rate, source_channels, effective_mode, negotiate_wire)
-        .map_err(PlaybackError::from_negotiation)
+    let _transition = lock_wire_negotiation(engine, negotiate_wire)?;
+    resolve_dsd_engine_sample_rate_raw(
+        engine,
+        dsd_rate,
+        source_channels,
+        effective_mode,
+        negotiate_wire,
+    )
+    .map_err(PlaybackError::from_negotiation)
 }
 
 fn verify_dsd_engine_rate_raw(
@@ -370,17 +461,19 @@ fn verify_dsd_engine_rate_raw(
 }
 
 pub fn verify_dsd_engine_rate(
+    engine: &FlickEngine,
     path: &Path,
     mode: DsdOutputMode,
     engine_rate: u32,
 ) -> Result<(), PlaybackError> {
+    engine.ensure_active()?;
     let rate = if matches!(mode, DsdOutputMode::Native | DsdOutputMode::Dop) {
         Some(crate::playback::preparation::probe_dsd(path)?.0)
     } else {
         None
     };
-    let output =
-        read_audio_engine(PlaybackOutput::snapshot).ok_or(PlaybackError::EngineNotInitialized)?;
+    let output = read_audio_engine(engine, PlaybackOutput::snapshot)
+        .ok_or(PlaybackError::EngineNotInitialized)?;
     if output.sample_rate != engine_rate {
         return Err(PlaybackError::OutputUnavailable(
             "Audio output changed during DSD verification".into(),
@@ -412,10 +505,13 @@ fn verify_dop_passthrough_raw(
     ))
 }
 
-pub fn verify_dop_passthrough(engine_rate: u32) -> Result<(), PlaybackError> {
-    read_audio_engine(|handle| verify_dop_passthrough_raw(handle.output_runtime(), engine_rate))
-        .ok_or(PlaybackError::EngineNotInitialized)?
-        .map_err(PlaybackError::from_negotiation)
+pub fn verify_dop_passthrough(engine: &FlickEngine, engine_rate: u32) -> Result<(), PlaybackError> {
+    engine.ensure_active()?;
+    read_audio_engine(engine, |handle| {
+        verify_dop_passthrough_raw(handle.output_runtime(), engine_rate)
+    })
+    .ok_or(PlaybackError::EngineNotInitialized)?
+    .map_err(PlaybackError::from_negotiation)
 }
 
 pub(crate) fn verify_dsd_output(
@@ -459,23 +555,26 @@ fn direct_usb_dsd_policy_active() -> bool {
 /// DoP -> PCM, explicit PCM stays PCM. Direct USB keeps hard format errors
 /// instead of silently substituting a carrier or PCM.
 pub fn negotiate_dsd_playback(
+    engine: &FlickEngine,
     path: &Path,
     dsd_rate: DsdRate,
     source_channels: u16,
 ) -> Result<NegotiatedDsdPlayback, PlaybackError> {
+    engine.ensure_active()?;
     let (probed_rate, probed_channels) = crate::playback::preparation::probe_dsd(path)?;
     if (probed_rate, probed_channels) != (dsd_rate, source_channels) {
         return Err(PlaybackError::InvalidSource(
             "DSD source rate or channels differ from the requested format".into(),
         ));
     }
-    let _transition = OUTPUT_TRANSITION.lock();
-    with_track_context(Some((dsd_rate, source_channels)), || {
-        let output = negotiate_dsd_output(dsd_rate, source_channels)?;
-        ENGINE_MANAGER
+    let _transition = engine.lock_transition()?;
+    with_track_context(engine, Some((dsd_rate, source_channels)), || {
+        let output = negotiate_dsd_output(engine, dsd_rate, source_channels)?;
+        engine
+            .manager()
             .with_rust_handle_mut(|handle| {
                 output.check_instance(handle)?;
-                output.apply_dsd_metadata(handle);
+                output.apply_track_metadata(handle);
                 Ok(())
             })
             .map_err(PlaybackError::from_negotiation)?;
@@ -488,17 +587,21 @@ pub fn negotiate_dsd_playback(
 }
 
 pub(crate) fn negotiate_dsd_output(
+    engine: &FlickEngine,
     dsd_rate: DsdRate,
     source_channels: u16,
 ) -> Result<PlaybackOutput, PlaybackError> {
-    clear_dsd_native_failure();
-    let requested_mode = current_dsd_output_mode();
+    engine.claim_output()?;
+    engine.engine_state().clear_dsd_native_failure();
+    let requested_mode = engine.engine_state().current_dsd_output_mode();
     let direct_usb = direct_usb_dsd_policy_active();
-    let mut effective_mode = effective_dsd_output_mode_for_rate_and_channels(
-        requested_mode,
-        Some(dsd_rate),
-        Some(source_channels),
-    );
+    let mut effective_mode = engine
+        .engine_state()
+        .effective_dsd_output_mode_for_rate_and_channels(
+            requested_mode,
+            Some(dsd_rate),
+            Some(source_channels),
+        );
     log_info!(
         "[AUDIO] DSD negotiation: requested={:?} dsd_rate={} channels={} initial={:?} direct_usb={}",
         requested_mode,
@@ -515,12 +618,22 @@ pub(crate) fn negotiate_dsd_output(
     let mut dop_fallback = None;
     loop {
         let preferred = if effective_mode == DsdOutputMode::PcmDecimation {
-            resolve_pcm_output_sample_rate_raw(Some(resolve_dsd_pcm_sample_rate(dsd_rate, 0)), true)
+            resolve_pcm_output_sample_rate_raw(
+                engine,
+                Some(resolve_dsd_pcm_sample_rate(dsd_rate, 0)),
+                true,
+            )
         } else {
-            resolve_dsd_engine_sample_rate_raw(dsd_rate, source_channels, effective_mode, true)
+            resolve_dsd_engine_sample_rate_raw(
+                engine,
+                dsd_rate,
+                source_channels,
+                effective_mode,
+                true,
+            )
         };
         let attempt = preferred.and_then(|rate| {
-            ENGINE_MANAGER.ensure_rust_engine_and_read(
+            engine.manager().ensure_rust_engine_and_read(
                 rate,
                 excluded.clone(),
                 Some(effective_mode),
@@ -550,7 +663,7 @@ pub(crate) fn negotiate_dsd_output(
             DsdOutputMode::Native
                 if verification_failed || error.starts_with("DSD_NATIVE_FALLBACK:") =>
             {
-                record_dsd_native_failure(&error);
+                engine.engine_state().record_dsd_native_failure(&error);
                 excluded.push(OutputStrategy::DsdNative);
                 DsdOutputMode::Dop
             }
@@ -588,6 +701,7 @@ mod tests {
 
     #[test]
     fn explicit_pcm_policy_never_resolves_to_raw_dsd() {
+        use crate::state::effective_dsd_output_mode_for_rate_and_channels;
         assert_eq!(
             effective_dsd_output_mode_for_rate_and_channels(
                 DsdOutputMode::PcmDecimation,
@@ -654,7 +768,7 @@ mod tests {
                 requested: DsdOutputMode::Auto,
                 dop_fallback: Some(stage),
             });
-            output.apply_dsd_metadata(&mut managed);
+            output.apply_track_metadata(&mut managed);
             assert_eq!(
                 managed.output_runtime().dsd_fallback_reason.as_deref(),
                 Some(reason)

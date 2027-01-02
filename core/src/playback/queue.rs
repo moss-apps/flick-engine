@@ -2,13 +2,13 @@
 
 use crate::audio::dsd_engine::dsd::DsdOutputMode;
 use crate::audio::source::PlaybackRange;
+use crate::engine::FlickEngine;
 use crate::playback::error::PlaybackError;
 use crate::playback::negotiation::{
     resolve_dsd_engine_sample_rate, resolve_track_playback_output_sample_rate,
     DEFAULT_ENGINE_SAMPLE_RATE,
 };
 use crate::playback::preparation::ProbedTrack;
-use crate::state::{current_dsd_output_mode, effective_dsd_output_mode_for_rate_and_channels};
 use std::path::Path;
 
 /// Output configuration a track needs if it is started with the full
@@ -28,18 +28,30 @@ pub struct TrackEnginePlan {
 
 /// Compute the engine configuration a track would require, mirroring the
 /// negotiation `play` performs for the same file.
-pub fn plan_track_engine_config(path: &Path) -> Result<TrackEnginePlan, PlaybackError> {
-    plan_probed_track(&ProbedTrack::local(path, PlaybackRange::default(), None)?)
+pub fn plan_track_engine_config(
+    engine: &FlickEngine,
+    path: &Path,
+) -> Result<TrackEnginePlan, PlaybackError> {
+    plan_probed_track(
+        engine,
+        &ProbedTrack::local(path, PlaybackRange::default(), None)?,
+    )
 }
 
-pub(crate) fn plan_probed_track(track: &ProbedTrack<'_>) -> Result<TrackEnginePlan, PlaybackError> {
+pub(crate) fn plan_probed_track(
+    engine: &FlickEngine,
+    track: &ProbedTrack<'_>,
+) -> Result<TrackEnginePlan, PlaybackError> {
+    engine.ensure_active()?;
     if let Some((rate, channels)) = track.dsd() {
-        let mode = effective_dsd_output_mode_for_rate_and_channels(
-            current_dsd_output_mode(),
-            Some(rate),
-            Some(channels),
-        );
-        let sample_rate = resolve_dsd_engine_sample_rate(rate, channels, mode, false)?
+        let mode = engine
+            .engine_state()
+            .effective_dsd_output_mode_for_rate_and_channels(
+                engine.engine_state().current_dsd_output_mode(),
+                Some(rate),
+                Some(channels),
+            );
+        let sample_rate = resolve_dsd_engine_sample_rate(engine, rate, channels, mode, false)?
             .unwrap_or(DEFAULT_ENGINE_SAMPLE_RATE);
         return Ok(TrackEnginePlan {
             sample_rate,
@@ -48,8 +60,9 @@ pub(crate) fn plan_probed_track(track: &ProbedTrack<'_>) -> Result<TrackEnginePl
             dsd_source_rate: Some(rate.sample_rate()),
         });
     }
-    let sample_rate = resolve_track_playback_output_sample_rate(Some(track.sample_rate()), false)?
-        .unwrap_or(DEFAULT_ENGINE_SAMPLE_RATE);
+    let sample_rate =
+        resolve_track_playback_output_sample_rate(engine, Some(track.sample_rate()), false)?
+            .unwrap_or(DEFAULT_ENGINE_SAMPLE_RATE);
     Ok(TrackEnginePlan {
         sample_rate,
         is_raw: false,
@@ -370,7 +383,8 @@ mod tests {
         let path = dir.join("tone.wav");
         write_test_wav(&path, 44_100, 2, 64);
 
-        let plan = plan_track_engine_config(&path).expect("plan");
+        let engine = FlickEngine::new();
+        let plan = plan_track_engine_config(&engine, &path).expect("plan");
         assert!(!plan.is_raw);
         assert_eq!(plan.dsd_mode, None);
         #[cfg(not(target_os = "android"))]

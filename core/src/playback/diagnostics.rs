@@ -6,7 +6,9 @@
 
 use crate::audio::commands::PlaybackState;
 use crate::audio::source::AudioSource;
-use crate::state::{current_dsd_output_mode, dsd_output_mode_label, ENGINE_MANAGER};
+use crate::engine::FlickEngine;
+use crate::playback::negotiation::read_audio_engine;
+use crate::state::dsd_output_mode_label;
 use serde::Serialize;
 
 /// Fidelity claim level. Only `NotMeasured` is currently produced.
@@ -114,9 +116,10 @@ fn source_diagnostics(source: &AudioSource) -> SourceDiagnostics {
 impl PlaybackDiagnostics {
     /// Capture the live engine configuration and the audible source's identity
     /// and metadata. The source fields are read together during track handoff.
-    pub fn capture() -> Self {
-        let requested_dsd_mode = dsd_output_mode_label(current_dsd_output_mode()).to_string();
-        let snapshot = ENGINE_MANAGER.read_rust_handle(|handle| {
+    pub fn capture(engine: &FlickEngine) -> Self {
+        let requested_dsd_mode =
+            dsd_output_mode_label(engine.engine_state().current_dsd_output_mode()).to_string();
+        let snapshot = read_audio_engine(engine, |handle| {
             let runtime = handle.output_runtime().clone();
             let state = match handle.state() {
                 PlaybackState::Idle => "idle",

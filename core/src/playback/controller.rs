@@ -1,9 +1,7 @@
-//! High-level playback orchestration.
+//! High-level playback operations on an owned [`FlickEngine`] handle.
 //!
-//! `PlaybackController` is the host-independent lifecycle API: prepare and
-//! negotiate output, start or queue playback, control transport, and expose
-//! typed diagnostics. It keeps the process-global engine manager for Phase 1B;
-//! moving ownership into an explicit handle is a later phase.
+//! `PlaybackController` remains a compatibility alias for `FlickEngine`; the
+//! lifecycle methods below are the public playback facade.
 
 use crate::audio::commands::{AudioEvent, PlaybackProgress, PlaybackState};
 use crate::audio::crossfader::CrossfadeCurve;
@@ -11,23 +9,18 @@ use crate::audio::crossfeed::CrossfeedLevel;
 use crate::audio::engine::{AudioEngineHandle, AudioOutputRuntimeState, MAX_VOLUME};
 use crate::audio::equalizer::EqBandSpec;
 use crate::audio::source::{PlaybackRange, SourceIdentity};
+use crate::engine::FlickEngine;
 use crate::playback::diagnostics::PlaybackDiagnostics;
 use crate::playback::error::PlaybackError;
 use crate::playback::negotiation::{
-    configure_pcm_output, negotiate_dsd_output, read_audio_engine, verify_dsd_output,
-    with_audio_engine, with_track_context, PlaybackOutput,
+    clear_dsd_runtime, configure_pcm_output, negotiate_dsd_output, read_audio_engine,
+    verify_dsd_output, with_audio_engine, with_track_context, PlaybackOutput,
 };
 use crate::playback::preparation::{validate_play_position, validate_playback_range, ProbedTrack};
 use crate::playback::queue::{
     decide_queue_plan, plan_probed_track, QueueOutcome, QueuePlanDecision, QueueSkipReason,
 };
-use crate::playback::usb_resume::{has_usb_idle_resume, UsbPlayRequest};
-use crate::playback::OUTPUT_TRANSITION;
-use crate::state::{
-    clear_dsd_context_if_generation, crossfade_pins_output_rate, dsd_context_generation,
-    set_crossfade_pins_output_rate, set_pending_crossfade, set_pending_crossfade_curve,
-    set_pending_crossfeed, set_pending_equalizer, set_pending_volume, ENGINE_MANAGER,
-};
+use crate::playback::usb_resume::UsbPlayRequest;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use log::info as log_info;
 use std::collections::HashMap;
@@ -69,16 +62,14 @@ pub fn wait_for_play_start(
     Ok(source)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PlaybackController;
+/// Compatibility name for the owned engine handle. Existing Phase 1B hosts
+/// can construct `PlaybackController::new()`; new hosts should use
+/// `FlickEngine::create(EngineConfig)` for the single-active lifecycle.
+pub type PlaybackController = FlickEngine;
 
-impl PlaybackController {
-    pub fn new() -> Self {
-        Self
-    }
-
+impl FlickEngine {
     pub fn is_initialized(&self) -> bool {
-        ENGINE_MANAGER.is_rust_initialized()
+        read_audio_engine(self, |_| ()).is_some()
     }
 
     /// Play a local file from an optional position relative to its range.
@@ -89,9 +80,10 @@ impl PlaybackController {
         end_secs: Option<f64>,
         position_secs: Option<f64>,
     ) -> Result<SourceIdentity, PlaybackError> {
+        self.ensure_active()?;
         let position_secs = validate_play_position(position_secs)?;
         let range = validate_playback_range(start_secs, end_secs)?;
-        Self::play_track(|| ProbedTrack::local(path.as_ref(), range, position_secs))
+        self.play_track(|| ProbedTrack::local(path.as_ref(), range, position_secs))
     }
 
     /// Play a remote HTTP PCM stream. DSD/WavPack are not supported over HTTP.
@@ -103,33 +95,35 @@ impl PlaybackController {
         end_secs: Option<f64>,
         position_secs: Option<f64>,
     ) -> Result<SourceIdentity, PlaybackError> {
+        self.ensure_active()?;
         let position_secs = validate_play_position(position_secs)?;
         let range = validate_playback_range(start_secs, end_secs)?;
-        Self::play_track(|| ProbedTrack::http(url, headers, range, position_secs))
+        self.play_track(|| ProbedTrack::http(url, headers, range, position_secs))
     }
 
     fn play_track<'a>(
+        &self,
         probe: impl FnOnce() -> Result<ProbedTrack<'a>, PlaybackError>,
     ) -> Result<SourceIdentity, PlaybackError> {
-        let request = UsbPlayRequest::capture()?;
+        let request = UsbPlayRequest::capture(self)?;
         let submitted = (|| {
             let track = probe()?;
-            let _transition = OUTPUT_TRANSITION.lock();
-            request.check_current()?;
-            with_track_context(track.dsd(), || {
-                let output = Self::configure_output(&track)?;
+            let _transition = self.lock_transition()?;
+            request.check_current(self)?;
+            with_track_context(self, track.dsd(), || {
+                let output = self.configure_output(&track)?;
                 let (source, decoder) =
                     track.spawn(output.mode, output.sample_rate, output.channels)?;
-                request.start(|handle| {
+                request.start(self, |handle| {
                     output.check_prepared(handle, &source.info)?;
                     let completion = handle.play_prepared(source, decoder)?;
-                    output.apply_dsd_metadata(handle);
+                    output.apply_track_metadata(handle);
                     Ok(completion)
                 })
             })
         })();
         let completion =
-            submitted.map_err(|error| request.check_current().err().unwrap_or(error))?;
+            submitted.map_err(|error| request.check_current(self).err().unwrap_or(error))?;
         wait_for_play_start(completion)
     }
 
@@ -140,7 +134,8 @@ impl PlaybackController {
         start_secs: Option<f64>,
         end_secs: Option<f64>,
     ) -> Result<QueueOutcome, PlaybackError> {
-        Self::queue_track(start_secs, end_secs, |range| {
+        self.ensure_active()?;
+        self.queue_track(start_secs, end_secs, |range| {
             ProbedTrack::local(path.as_ref(), range, None)
         })
     }
@@ -153,31 +148,33 @@ impl PlaybackController {
         start_secs: Option<f64>,
         end_secs: Option<f64>,
     ) -> Result<QueueOutcome, PlaybackError> {
-        Self::queue_track(start_secs, end_secs, |range| {
+        self.ensure_active()?;
+        self.queue_track(start_secs, end_secs, |range| {
             ProbedTrack::http(url, headers, range, None)
         })
     }
 
     fn queue_track<'a>(
+        &self,
         start_secs: Option<f64>,
         end_secs: Option<f64>,
         probe: impl FnOnce(PlaybackRange) -> Result<ProbedTrack<'a>, PlaybackError>,
     ) -> Result<QueueOutcome, PlaybackError> {
-        if ENGINE_MANAGER.is_repeat_one() {
+        if self.manager().is_repeat_one() {
             return Ok(QueueOutcome::Skipped(QueueSkipReason::RepeatOne));
         }
         let range = validate_playback_range(start_secs, end_secs)?;
-        if !ENGINE_MANAGER.is_rust_initialized() && has_usb_idle_resume() {
+        if !self.manager().is_rust_initialized() && self.has_usb_idle_resume() {
             return Ok(QueueOutcome::Skipped(QueueSkipReason::UsbIdleResume));
         }
         let track = probe(range)?;
         let (completion, resampled_for_crossfade) = {
-            let _transition = OUTPUT_TRANSITION.lock();
-            if ENGINE_MANAGER.is_repeat_one() {
+            let _transition = self.lock_transition()?;
+            if self.manager().is_repeat_one() {
                 return Ok(QueueOutcome::Skipped(QueueSkipReason::RepeatOne));
             }
-            if let Some(output) = read_audio_engine(PlaybackOutput::snapshot) {
-                let plan = plan_probed_track(&track)?;
+            if let Some(output) = read_audio_engine(self, PlaybackOutput::snapshot) {
+                let plan = plan_probed_track(self, &track)?;
                 if output.runtime.direct_usb_active
                     && output.runtime.dsd_source_rate != plan.dsd_source_rate
                 {
@@ -188,7 +185,7 @@ impl PlaybackController {
                     output.sample_rate,
                     Some(output.mode),
                     &plan,
-                    crossfade_pins_output_rate(),
+                    self.engine_state().crossfade_pins_output_rate(),
                 );
                 if decision == QueuePlanDecision::Skip {
                     log_info!(
@@ -204,7 +201,7 @@ impl PlaybackController {
                     verify_dsd_output(&output, mode, rate, false)
                         .map_err(PlaybackError::from_negotiation)?;
                 }
-                Self::submit_queue(
+                self.submit_queue(
                     track,
                     &output,
                     false,
@@ -212,12 +209,12 @@ impl PlaybackController {
                 )?
             } else {
                 // Idle teardown can finish while a successor is being probed.
-                if has_usb_idle_resume() {
+                if self.has_usb_idle_resume() {
                     return Ok(QueueOutcome::Skipped(QueueSkipReason::UsbIdleResume));
                 }
-                with_track_context(track.dsd(), || {
-                    let output = Self::configure_output(&track)?;
-                    Self::submit_queue(track, &output, true, false)
+                with_track_context(self, track.dsd(), || {
+                    let output = self.configure_output(&track)?;
+                    self.submit_queue(track, &output, true, false)
                 })?
             }
         };
@@ -231,6 +228,7 @@ impl PlaybackController {
     }
 
     fn submit_queue(
+        &self,
         track: ProbedTrack<'_>,
         output: &PlaybackOutput,
         initialized_for_queue: bool,
@@ -238,12 +236,13 @@ impl PlaybackController {
     ) -> Result<(Receiver<bool>, bool), PlaybackError> {
         let (source, decoder) = track.spawn(output.mode, output.sample_rate, output.channels)?;
         let resampled_for_crossfade = crossfade_pin && source.info.resampled;
-        let completion = ENGINE_MANAGER
+        let completion = self
+            .manager()
             .with_rust_handle_mut(|handle| {
                 output.check_prepared(handle, &source.info)?;
                 let completion = handle.queue_next_prepared_with_ack(source, decoder)?;
                 if initialized_for_queue {
-                    output.apply_dsd_metadata(handle);
+                    output.apply_track_metadata(handle);
                 }
                 Ok(completion)
             })
@@ -251,56 +250,57 @@ impl PlaybackController {
         Ok((completion, resampled_for_crossfade))
     }
 
-    fn configure_output(track: &ProbedTrack<'_>) -> Result<PlaybackOutput, PlaybackError> {
+    fn configure_output(&self, track: &ProbedTrack<'_>) -> Result<PlaybackOutput, PlaybackError> {
         match track.dsd() {
-            Some((rate, channels)) => negotiate_dsd_output(rate, channels),
-            None => configure_pcm_output(Some(track.sample_rate())),
+            Some((rate, channels)) => negotiate_dsd_output(self, rate, channels),
+            None => configure_pcm_output(self, Some(track.sample_rate())),
         }
     }
 
     pub fn pause(&self) -> Result<(), PlaybackError> {
-        let completion = with_audio_engine(|handle| handle.pause())?;
+        let completion = with_audio_engine(self, |handle| handle.pause())?;
         wait_for_native_completion(completion, "Audio pause")
     }
 
     pub fn resume(&self) -> Result<(), PlaybackError> {
-        let completion = with_audio_engine(|handle| handle.resume())?;
+        let completion = with_audio_engine(self, |handle| handle.resume())?;
         wait_for_native_completion(completion, "Audio resume")
     }
 
     pub fn stop(&self) -> Result<(), PlaybackError> {
         let (generation, completion) = {
-            let _transition = OUTPUT_TRANSITION.lock();
+            let _transition = self.lock_transition()?;
             (
-                dsd_context_generation(),
-                with_audio_engine(|handle| handle.stop())?,
+                self.engine_state().dsd_context_generation(),
+                with_audio_engine(self, |handle| handle.stop())?,
             )
         };
         wait_for_native_completion(completion, "Audio stop")?;
         // Retire only the context this stop observed. A concurrent play may
         // have installed newer DSD metadata while the transport wound down.
-        let _transition = OUTPUT_TRANSITION.lock();
-        clear_dsd_context_if_generation(generation);
+        if let Ok(_transition) = self.lock_transition() {
+            if self
+                .engine_state()
+                .clear_dsd_context_if_generation(generation)
+            {
+                clear_dsd_runtime(self);
+            }
+        }
         Ok(())
     }
 
     pub fn seek(&self, position_secs: f64) -> Result<(), PlaybackError> {
+        self.ensure_active()?;
         validate_play_position(Some(position_secs))?;
-        with_audio_engine(|handle| handle.seek(position_secs))
+        with_audio_engine(self, |handle| handle.seek(position_secs))
     }
 
     pub fn skip_to_next(&self) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| handle.skip_to_next())
+        with_audio_engine(self, |handle| handle.skip_to_next())
     }
 
     pub fn shutdown(&self) -> Result<(), PlaybackError> {
-        let _transition = OUTPUT_TRANSITION.lock();
-        let generation = dsd_context_generation();
-        ENGINE_MANAGER
-            .shutdown()
-            .map_err(|error| PlaybackError::from_engine_message("audio shutdown", error))?;
-        clear_dsd_context_if_generation(generation);
-        Ok(())
+        self.release()
     }
 
     // ---------------------------------------------------------------------
@@ -308,10 +308,12 @@ impl PlaybackController {
     // ---------------------------------------------------------------------
 
     fn update_output_setting(
+        &self,
         apply: impl FnOnce(&AudioEngineHandle) -> Result<(), String>,
         remember: impl FnOnce(),
     ) -> Result<(), PlaybackError> {
-        ENGINE_MANAGER.with_optional_rust_handle(|handle| {
+        self.manager().with_optional_rust_handle(|handle| {
+            self.ensure_active()?;
             let applied = handle.map(apply).transpose().map_err(|error| {
                 PlaybackError::from_engine_message("update output setting", error)
             })?;
@@ -322,9 +324,10 @@ impl PlaybackController {
 
     pub fn set_volume(&self, volume: f32) -> Result<(), PlaybackError> {
         let clamped = volume.clamp(0.0, MAX_VOLUME);
-        match Self::update_output_setting(
+        let state = self.engine_state();
+        match self.update_output_setting(
             |handle| handle.set_volume(clamped),
-            || set_pending_volume(clamped),
+            || state.set_pending_volume(clamped),
         ) {
             Err(PlaybackError::EngineNotInitialized) => Ok(()),
             result => result,
@@ -333,12 +336,12 @@ impl PlaybackController {
 
     pub fn set_replaygain(&self, gain_db: f32) -> Result<(), PlaybackError> {
         let clamped = gain_db.clamp(-60.0, 30.0);
-        with_audio_engine(|handle| handle.set_replaygain(clamped))
+        with_audio_engine(self, |handle| handle.set_replaygain(clamped))
     }
 
     pub fn set_replaygain_default(&self, gain_db: f32) -> Result<(), PlaybackError> {
         let clamped = gain_db.clamp(-60.0, 30.0);
-        with_audio_engine(|handle| handle.set_replaygain_default(clamped))
+        with_audio_engine(self, |handle| handle.set_replaygain_default(clamped))
     }
 
     pub fn set_equalizer(
@@ -348,16 +351,18 @@ impl PlaybackController {
         specs: Vec<EqBandSpec>,
     ) -> Result<(), PlaybackError> {
         let live_specs = specs.clone();
-        Self::update_output_setting(
+        let state = self.engine_state();
+        self.update_output_setting(
             |handle| handle.set_equalizer(enabled, preamp_db, live_specs),
-            || set_pending_equalizer(enabled, preamp_db, specs),
+            || state.set_pending_equalizer(enabled, preamp_db, specs),
         )
     }
 
     pub fn set_crossfeed(&self, level: u8) -> Result<(), PlaybackError> {
-        Self::update_output_setting(
+        let state = self.engine_state();
+        self.update_output_setting(
             |handle| handle.set_crossfeed(CrossfeedLevel::from_u8(level)),
-            || set_pending_crossfeed(level),
+            || state.set_pending_crossfeed(level),
         )
     }
 
@@ -365,35 +370,33 @@ impl PlaybackController {
         // While crossfade is on, keep the output clock pinned to the rate of
         // the track that started playback so mismatched-rate successors can
         // still be queued and faded; explicit plays renegotiate natively.
-        let _transition = OUTPUT_TRANSITION.lock();
-        Self::update_output_setting(
+        let _transition = self.lock_transition()?;
+        let state = self.engine_state();
+        self.update_output_setting(
             |handle| handle.set_crossfade(enabled, duration_secs),
             || {
-                set_pending_crossfade(enabled, duration_secs);
-                set_crossfade_pins_output_rate(enabled);
+                state.set_pending_crossfade(enabled, duration_secs);
+                state.set_crossfade_pins_output_rate(enabled);
             },
         )
     }
 
     pub fn set_crossfade_curve(&self, curve: CrossfadeCurve) -> Result<(), PlaybackError> {
-        Self::update_output_setting(
+        let state = self.engine_state();
+        self.update_output_setting(
             |handle| handle.set_crossfade_curve(curve),
-            || set_pending_crossfade_curve(curve),
+            || state.set_pending_crossfade_curve(curve),
         )
     }
 
-    pub fn set_repeat_one(&self, enabled: bool) -> Result<(), PlaybackError> {
-        ENGINE_MANAGER
-            .set_repeat_one(enabled)
-            .map_err(|error| PlaybackError::from_engine_message("set repeat one", error))
-    }
-
     pub fn set_playback_speed(&self, speed: f32) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| handle.set_playback_speed(speed))
+        self.ensure_active()?;
+        with_audio_engine(self, |handle| handle.set_playback_speed(speed))
     }
 
     pub fn set_pitch_shift(&self, semitones: f32) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| handle.set_pitch_shift(semitones))
+        self.ensure_active()?;
+        with_audio_engine(self, |handle| handle.set_pitch_shift(semitones))
     }
 
     pub fn set_compressor(
@@ -405,7 +408,7 @@ impl PlaybackController {
         release_ms: f32,
         makeup_gain_db: f32,
     ) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| {
+        with_audio_engine(self, |handle| {
             handle.set_compressor(
                 enabled,
                 threshold_db,
@@ -424,7 +427,7 @@ impl PlaybackController {
         ceiling_db: f32,
         release_ms: f32,
     ) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| {
+        with_audio_engine(self, |handle| {
             handle.set_limiter(enabled, input_gain_db, ceiling_db, release_ms)
         })
     }
@@ -443,7 +446,7 @@ impl PlaybackController {
         feedback: f32,
         width: f32,
     ) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| {
+        with_audio_engine(self, |handle| {
             handle.set_fx(
                 enabled, balance, tempo, damp, filter_hz, delay_ms, size, mix, feedback, width,
             )
@@ -451,31 +454,45 @@ impl PlaybackController {
     }
 
     pub fn set_convolver(&self, enabled: bool, mix: f32) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| handle.set_convolver(enabled, mix))
+        with_audio_engine(self, |handle| handle.set_convolver(enabled, mix))
     }
 
     pub fn set_convolver_ir(&self, coeffs: Vec<Vec<f32>>) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| handle.set_convolver_ir(coeffs))
+        with_audio_engine(self, |handle| handle.set_convolver_ir(coeffs))
     }
 
     pub fn clear_convolver_ir(&self) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| handle.clear_convolver_ir())
+        with_audio_engine(self, |handle| handle.clear_convolver_ir())
     }
 
     pub fn load_ir(&self, path: impl AsRef<Path>) -> Result<(), PlaybackError> {
-        let rate = with_audio_engine(|handle| Ok(handle.sample_rate()))?;
+        let (rate, instance) = with_audio_engine(self, |handle| {
+            Ok((handle.sample_rate(), handle.instance_token()))
+        })?;
         let coeffs = crate::audio::ir_loader::load_ir(path.as_ref(), rate).map_err(|error| {
             PlaybackError::DecoderFailure(format!("Failed to load impulse response: {error}"))
         })?;
-        with_audio_engine(|handle| handle.set_convolver_ir(coeffs))
+        with_audio_engine(self, |handle| {
+            if !handle.matches_instance(&instance) {
+                return Err(
+                    "Output unavailable: audio output changed while loading the impulse response"
+                        .into(),
+                );
+            }
+            handle.set_convolver_ir(coeffs)
+        })
     }
 
     pub fn set_pipeline_passthrough(&self, passthrough: bool) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| handle.set_pipeline_mode_passthrough(passthrough))
+        with_audio_engine(self, |handle| {
+            handle.set_pipeline_mode_passthrough(passthrough)
+        })
     }
 
     pub fn set_pipeline_volume_only(&self, volume_only: bool) -> Result<(), PlaybackError> {
-        with_audio_engine(|handle| handle.set_pipeline_mode_volume_only(volume_only))
+        with_audio_engine(self, |handle| {
+            handle.set_pipeline_mode_volume_only(volume_only)
+        })
     }
 
     // ---------------------------------------------------------------------
@@ -483,10 +500,13 @@ impl PlaybackController {
     // ---------------------------------------------------------------------
 
     pub fn state(&self) -> Option<PlaybackState> {
-        read_audio_engine(|handle| handle.state())
+        read_audio_engine(self, |handle| handle.state())
     }
 
     pub fn state_label(&self) -> String {
+        if self.is_released() {
+            return "released".to_string();
+        }
         match self.state() {
             None => "uninitialized".to_string(),
             Some(PlaybackState::Idle) => "idle".to_string(),
@@ -499,55 +519,52 @@ impl PlaybackController {
     }
 
     pub fn progress(&self) -> Option<PlaybackProgress> {
-        read_audio_engine(|handle| handle.get_progress()).flatten()
+        read_audio_engine(self, |handle| handle.get_progress()).flatten()
     }
 
     pub fn poll_event(&self) -> Option<AudioEvent> {
-        read_audio_engine(|handle| handle.try_recv_event()).flatten()
+        read_audio_engine(self, |handle| handle.try_recv_event()).flatten()
     }
 
     pub fn sample_rate(&self) -> Option<u32> {
-        read_audio_engine(|handle| handle.sample_rate())
+        read_audio_engine(self, |handle| handle.sample_rate())
     }
 
     pub fn channels(&self) -> Option<usize> {
-        read_audio_engine(|handle| handle.channels())
+        read_audio_engine(self, |handle| handle.channels())
     }
 
     pub fn current_path(&self) -> Option<String> {
-        read_audio_engine(|handle| handle.get_current_path())
+        read_audio_engine(self, |handle| handle.get_current_path())
             .flatten()
             .map(|path| path.to_string_lossy().to_string())
     }
 
     pub fn current_source(&self) -> Option<SourceIdentity> {
-        read_audio_engine(|handle| handle.get_current_source()).flatten()
+        read_audio_engine(self, |handle| handle.get_current_source()).flatten()
     }
 
     pub fn has_queued_next(&self) -> bool {
-        !ENGINE_MANAGER.is_repeat_one()
-            && read_audio_engine(|handle| handle.has_queued_next()).unwrap_or(false)
+        !self.is_released()
+            && !self.manager().is_repeat_one()
+            && read_audio_engine(self, |handle| handle.has_queued_next()).unwrap_or(false)
     }
 
     pub fn output_runtime(&self) -> Option<AudioOutputRuntimeState> {
-        read_audio_engine(|handle| handle.output_runtime().clone())
+        read_audio_engine(self, |handle| handle.output_runtime().clone())
     }
 
     pub fn diagnostics(&self) -> PlaybackDiagnostics {
-        PlaybackDiagnostics::capture()
+        PlaybackDiagnostics::capture(self)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{clear_dsd_track_rate, set_dsd_source_channels, set_dsd_track_rate};
 
     #[test]
     fn uninitialized_controller_reports_uninitialized_state() {
-        if ENGINE_MANAGER.is_rust_initialized() {
-            return;
-        }
         let controller = PlaybackController::new();
         assert_eq!(controller.state(), None);
         assert_eq!(controller.state_label(), "uninitialized");
@@ -588,35 +605,94 @@ mod tests {
 
     #[test]
     fn dsd_stop_generation_check_is_preserved() {
-        let _transition = OUTPUT_TRANSITION.lock();
-        clear_dsd_track_rate();
-        set_dsd_track_rate(176_400);
-        set_dsd_source_channels(2);
-        let observed = dsd_context_generation();
+        let engine = FlickEngine::new();
+        let state = engine.engine_state();
+        let _transition = engine.lock_transition().unwrap();
+        state.clear_dsd_track_rate();
+        state.set_dsd_track_rate(176_400);
+        state.set_dsd_source_channels(2);
+        let observed = state.dsd_context_generation();
         // A newer play installs a new context while the old stop is pending.
-        set_dsd_track_rate(352_800);
-        set_dsd_source_channels(2);
-        assert!(!clear_dsd_context_if_generation(observed));
-        assert_eq!(crate::state::current_dsd_track_rate(), Some(352_800));
-        let newer = dsd_context_generation();
-        assert!(clear_dsd_context_if_generation(newer));
-        assert_eq!(crate::state::current_dsd_track_rate(), None);
-        assert_eq!(crate::state::current_dsd_source_channels(), None);
+        state.set_dsd_track_rate(352_800);
+        state.set_dsd_source_channels(2);
+        assert!(!state.clear_dsd_context_if_generation(observed));
+        assert_eq!(state.current_dsd_track_rate(), Some(352_800));
+        let newer = state.dsd_context_generation();
+        assert!(state.clear_dsd_context_if_generation(newer));
+        assert_eq!(state.current_dsd_track_rate(), None);
+        assert_eq!(state.current_dsd_source_channels(), None);
+    }
+
+    #[test]
+    fn acknowledged_stop_clears_dsd_runtime_metadata() {
+        use crate::audio::commands::AudioCommand;
+        use crate::audio::dsd_engine::dsd::{DsdOutputMode, DsdRate};
+
+        let engine = FlickEngine::new();
+        let dsd_rate = DsdRate::Dsd64.sample_rate();
+        engine
+            .engine_state()
+            .stage_dsd_context(Some((dsd_rate, 2)))
+            .commit();
+        let (mut output, commands) = AudioEngineHandle::without_output_for_test(176_400);
+        output.set_dsd_runtime_context(Some(dsd_rate), Some(DsdOutputMode::Auto), None);
+        engine
+            .manager()
+            .install_rust_handle(output, |_| ())
+            .unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(AudioCommand::SetVolume { .. })
+        ));
+        assert_eq!(engine.diagnostics().dsd_source_rate, Some(dsd_rate));
+
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| engine.stop());
+            let command = commands.recv_timeout(COMMAND_ACK_TIMEOUT).unwrap();
+            let AudioCommand::Stop { completed } = command else {
+                panic!("expected a stop command");
+            };
+            completed.send(()).unwrap();
+            stop.join().unwrap().unwrap();
+        });
+
+        let diagnostics = engine.diagnostics();
+        assert!(diagnostics.initialized);
+        assert_eq!(diagnostics.dsd_source_rate, None);
+        assert_eq!(diagnostics.dsd_transport, None);
+        assert_eq!(engine.engine_state().current_dsd_track_rate(), None);
     }
 
     #[test]
     fn failed_output_preparation_does_not_retire_a_retained_dsd_context() {
-        let _transition = OUTPUT_TRANSITION.lock();
-        crate::state::stage_dsd_context(Some((2_822_400, 2))).commit();
-        let before = dsd_context_generation();
+        let engine = FlickEngine::new();
+        let state = engine.engine_state();
+        let _transition = engine.lock_transition().unwrap();
+        state.stage_dsd_context(Some((2_822_400, 2))).commit();
+        let before = state.dsd_context_generation();
 
-        let change = crate::state::stage_dsd_context(Some((5_644_800, 4)));
+        let change = state.stage_dsd_context(Some((5_644_800, 4)));
         change.rollback(true);
 
-        assert_eq!(dsd_context_generation(), before);
-        assert_eq!(crate::state::current_dsd_track_rate(), Some(2_822_400));
-        assert_eq!(crate::state::current_dsd_source_channels(), Some(2));
-        assert!(clear_dsd_context_if_generation(before));
+        assert_eq!(state.dsd_context_generation(), before);
+        assert_eq!(state.current_dsd_track_rate(), Some(2_822_400));
+        assert_eq!(state.current_dsd_source_channels(), Some(2));
+        assert!(state.clear_dsd_context_if_generation(before));
+    }
+
+    #[test]
+    fn released_controller_rejects_commands() {
+        let controller = PlaybackController::new();
+        controller.release().unwrap();
+        assert_eq!(controller.state_label(), "released");
+        assert!(matches!(
+            controller.pause(),
+            Err(PlaybackError::EngineReleased)
+        ));
+        assert!(matches!(
+            controller.set_volume(0.5),
+            Err(PlaybackError::EngineReleased)
+        ));
     }
 
     #[test]
