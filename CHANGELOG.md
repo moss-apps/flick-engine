@@ -22,3 +22,10 @@ once releases begin.
 - Dependency-boundary architecture notes, native dependency licensing inventory,
   and Phase 1A regression baseline record.
 - Android arm64 Rust cross-build check in CI.
+- Host-independent playback orchestration in `core/src/playback/`:
+  source/range preparation, output and DSD negotiation with verification,
+  gapless/crossfade queue planning, direct USB reconnect and idle-resume
+  guards, and a `PlaybackController` lifecycle facade.
+- Typed `PlaybackError` variants, explicit `QueueOutcome` reporting, and
+  structured diagnostics with fidelity capped at `not_measured`.
+- Playback contract tests and CI triggers for the `versionF` branch.
