@@ -1,5 +1,8 @@
 # Phase 1B playback orchestration record
 
+> Historical phase record. The process-global state referenced below was
+> replaced by the owned handle in Phase 1D; see `phase-1d-owned-engine.md`.
+
 ## Scope
 
 Phase 1B moves playback orchestration into `flick-engine-core` so the Rust core

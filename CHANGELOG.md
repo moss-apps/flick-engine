@@ -29,3 +29,10 @@ once releases begin.
 - Typed `PlaybackError` variants, explicit `QueueOutcome` reporting, and
   structured diagnostics with fidelity capped at `not_measured`.
 - Playback contract tests and CI triggers for the `versionF` branch.
+- Phase 1D owned `FlickEngine` public Rust handle and lifecycle
+  (`create`, `configure`, playback, `release`), with typed `EngineAlreadyActive`,
+  `EngineReleased`, and `InvalidConfiguration` errors.
+- Per-engine `EngineState`: pending settings, DSD negotiation context, USB
+  reconnect target, and runtime configuration moved out of process-global
+  statics into the owned handle, while preserving output-recreation settings
+  retention and Phase 1B orchestration contracts.
