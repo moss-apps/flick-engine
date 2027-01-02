@@ -2123,13 +2123,6 @@ pub(crate) fn owns_usb_idle_resume(ticket: u64) -> bool {
         })
 }
 
-pub(crate) fn has_usb_idle_resume() -> bool {
-    DIRECT_USB_STATE
-        .lock()
-        .as_ref()
-        .is_some_and(|state| state.idle_resume.is_some())
-}
-
 pub(crate) fn forget_usb_idle_resume(ticket: u64) {
     if let Some(state) = DIRECT_USB_STATE
         .lock()
@@ -2942,12 +2935,16 @@ pub(crate) fn preview_android_direct_output_sample_rate(
 pub(crate) fn negotiate_android_direct_output_sample_rate(
     request: DirectUsbFormatRequest,
     preferred_sample_rate: Option<u32>,
+    idle_resume_ticket: Option<u64>,
 ) -> Result<Option<u32>, String> {
     if !android_direct_usb_enabled() {
         return Ok(preferred_sample_rate);
     }
 
     let session_gate = USB_SESSION_GATE.lock();
+    if APP_ROUTER_ACTIVE.load(Ordering::Acquire) {
+        return Err("Output unavailable: App Router owns the USB DAC".into());
+    }
     if USB_SESSION_CLEAR_PENDING.load(Ordering::SeqCst) {
         return Err("Android direct USB is being released".to_string());
     }
@@ -2964,7 +2961,7 @@ pub(crate) fn negotiate_android_direct_output_sample_rate(
             return Ok(preferred_sample_rate);
         };
 
-        if let Some(ticket) = crate::state::armed_usb_idle_resume() {
+        if let Some(ticket) = idle_resume_ticket {
             let idle = state
                 .idle_resume
                 .filter(|idle| {
@@ -5255,7 +5252,9 @@ fn create_android_usb_backend_inner(
     // App Router sessions never own an idle resume ticket.
     #[cfg(target_os = "android")]
     let idle_ticket = match &source {
-        AndroidUsbSource::Local(_) => crate::state::armed_usb_idle_resume(),
+        AndroidUsbSource::Local(callback_data) => {
+            callback_data.engine_state().armed_usb_idle_resume()
+        }
         AndroidUsbSource::AppRouter(_) => None,
     };
     #[cfg(not(target_os = "android"))]

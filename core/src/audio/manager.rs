@@ -1,14 +1,36 @@
 use crate::audio::engine::{
-    create_audio_engine, desired_output_signature_for_dsd_mode, AudioApiPreference,
-    AudioEngineHandle, TUNING_432HZ_ENABLED,
+    desired_output_signature_for_dsd_mode, open_audio_engine, AudioApiPreference, AudioEngineHandle,
 };
 use crate::audio::strategy::OutputStrategy;
 
 use crate::audio::dsd_engine::dsd::DsdOutputMode;
+use crate::state::EngineState;
 use parking_lot::Mutex;
-use std::sync::OnceLock;
-use tokio::runtime::{Builder, Runtime};
-use tokio::sync::Mutex as AsyncMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+static OUTPUT_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+/// A reservation shared by all local playback entry points. Drop it only
+/// after the output thread and its backend have closed.
+pub(super) struct OutputLease(());
+
+impl OutputLease {
+    pub(super) const BUSY: &str = "An engine is already active in this process";
+
+    pub(super) fn try_acquire() -> Option<Self> {
+        OUTPUT_CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(()))
+    }
+}
+
+impl Drop for OutputLease {
+    fn drop(&mut self) {
+        OUTPUT_CLAIMED.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCapability {
@@ -92,67 +114,42 @@ pub struct EngineSelection {
     pub high_res_mode: bool,
 }
 
+#[derive(Default)]
 struct EngineManagerState {
     current: Option<AudioEngine>,
     rust_handle: Option<AudioEngineHandle>,
+    output_lease: Option<OutputLease>,
     repeat_one: bool,
     high_res_mode: bool,
-    dap_bit_perfect_enabled: bool,
     audio_api_preference: AudioApiPreference,
     capability_snapshot: AudioCapabilitySnapshot,
 }
 
-impl Default for EngineManagerState {
-    fn default() -> Self {
-        Self {
-            current: None,
-            rust_handle: None,
-            repeat_one: false,
-            high_res_mode: false,
-            dap_bit_perfect_enabled: true,
-            audio_api_preference: AudioApiPreference::Auto,
-            capability_snapshot: AudioCapabilitySnapshot::default(),
-        }
-    }
-}
-
-impl EngineManagerState {
-    fn install_rust_handle(&mut self, handle: AudioEngineHandle) -> Result<(), String> {
-        // A play can replace the engine to switch rates or output strategies.
-        // Enqueue the latest guard before exposing the handle to play/queue calls.
-        if self.repeat_one {
-            handle.set_repeat_one(true)?;
-        }
-        self.current = Some(AudioEngine::Rust);
-        self.rust_handle = Some(handle);
-        Ok(())
-    }
-}
-
 pub struct EngineManager {
-    runtime: OnceLock<Runtime>,
-    init_gate: AsyncMutex<()>,
+    init_gate: Mutex<()>,
     state: Mutex<EngineManagerState>,
+    engine_state: Arc<EngineState>,
 }
 
 impl EngineManager {
     pub fn new() -> Self {
+        Self::with_state(Arc::new(EngineState::new()))
+    }
+
+    pub(crate) fn with_state(engine_state: Arc<EngineState>) -> Self {
         Self {
-            runtime: OnceLock::new(),
-            init_gate: AsyncMutex::new(()),
+            init_gate: Mutex::new(()),
             state: Mutex::new(EngineManagerState::default()),
+            engine_state,
         }
     }
 
-    fn runtime(&self) -> &Runtime {
-        self.runtime.get_or_init(|| {
-            Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("audio-engine-manager")
-                .enable_all()
-                .build()
-                .expect("failed to create engine manager runtime")
-        })
+    pub(crate) fn try_claim_output(&self) -> bool {
+        let mut state = self.state.lock();
+        if state.output_lease.is_none() {
+            state.output_lease = OutputLease::try_acquire();
+        }
+        state.output_lease.is_some()
     }
 
     pub fn init(&self) {
@@ -175,11 +172,11 @@ impl EngineManager {
     }
 
     pub fn set_dap_bit_perfect_enabled(&self, enabled: bool) {
-        self.state.lock().dap_bit_perfect_enabled = enabled;
+        self.engine_state.set_dap_bit_perfect_enabled(enabled);
     }
 
     pub fn get_dap_bit_perfect_enabled(&self) -> bool {
-        self.state.lock().dap_bit_perfect_enabled
+        self.engine_state.dap_bit_perfect_enabled()
     }
 
     /// Set the preferred Android audio API (AAudio / OpenSL ES / Auto). The
@@ -195,7 +192,7 @@ impl EngineManager {
     }
 
     pub fn set_432hz_tuning_enabled(&self, enabled: bool) {
-        TUNING_432HZ_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+        self.engine_state.set_tuning_432hz_enabled(enabled);
         let _ = self.with_rust_handle(|handle| {
             handle.set_432hz_tuning_enabled(enabled);
             Ok(())
@@ -220,11 +217,11 @@ impl EngineManager {
 
     pub fn set_repeat_one(&self, enabled: bool) -> Result<(), String> {
         let mut state = self.state.lock();
-        state.repeat_one = enabled;
-        match state.rust_handle.as_ref() {
-            Some(handle) => handle.set_repeat_one(enabled),
-            None => Ok(()),
+        if let Some(handle) = state.rust_handle.as_ref() {
+            handle.set_repeat_one(enabled)?;
         }
+        state.repeat_one = enabled;
+        Ok(())
     }
 
     pub fn is_repeat_one(&self) -> bool {
@@ -232,16 +229,17 @@ impl EngineManager {
     }
 
     pub fn selection(&self, preferred_sample_rate: Option<u32>) -> Result<EngineSelection, String> {
-        self.runtime()
-            .block_on(self.selection_async(preferred_sample_rate))
+        let high_res_mode = self.state.lock().high_res_mode;
+        let capability_snapshot = self.capability_snapshot(preferred_sample_rate)?;
+        Ok(selection_from_snapshot(capability_snapshot, high_res_mode))
     }
 
     pub fn capability_snapshot(
         &self,
         preferred_sample_rate: Option<u32>,
     ) -> Result<AudioCapabilitySnapshot, String> {
-        self.runtime()
-            .block_on(self.capability_snapshot_async(preferred_sample_rate))
+        let capability_hint = self.state.lock().capability_snapshot.clone();
+        Ok(detect_capabilities(preferred_sample_rate, capability_hint))
     }
 
     pub fn is_dac_available(&self, preferred_sample_rate: Option<u32>) -> Result<bool, String> {
@@ -255,11 +253,12 @@ impl EngineManager {
         excluded_strategies: Vec<OutputStrategy>,
         resolved_dsd_mode: Option<DsdOutputMode>,
     ) -> Result<(), String> {
-        self.runtime().block_on(self.ensure_rust_engine_async(
+        self.ensure_rust_engine_and_read(
             preferred_sample_rate,
             excluded_strategies,
             resolved_dsd_mode,
-        ))
+            |_| (),
+        )
     }
 
     pub fn with_rust_handle<T>(
@@ -275,8 +274,16 @@ impl EngineManager {
     }
 
     pub fn read_rust_handle<T>(&self, f: impl FnOnce(&AudioEngineHandle) -> T) -> Option<T> {
-        let state = self.state.lock();
-        state.rust_handle.as_ref().map(f)
+        self.with_optional_rust_handle(|handle| handle.map(f))
+    }
+
+    /// Keep a live command and its saved setting ordered against installation
+    /// of a replacement handle. Callbacks only perform short, nonblocking work.
+    pub(crate) fn with_optional_rust_handle<T>(
+        &self,
+        f: impl FnOnce(Option<&AudioEngineHandle>) -> T,
+    ) -> T {
+        f(self.state.lock().rust_handle.as_ref())
     }
 
     pub fn with_rust_handle_mut<T>(
@@ -292,40 +299,43 @@ impl EngineManager {
     }
 
     pub fn shutdown(&self) -> Result<(), String> {
-        self.runtime().block_on(self.shutdown_async())
+        let _gate = self.init_gate.lock();
+        let result = self.close_output(|_| true);
+        #[cfg(all(feature = "uac2", target_os = "android"))]
+        {
+            let ticket = self.engine_state.with_usb_reconnect_target(|target| {
+                target.replace(None);
+                target.captured_idle_ticket.take()
+            });
+            if let Some(ticket) = ticket {
+                crate::uac2::forget_usb_idle_resume(ticket);
+            }
+        }
+        self.state.lock().output_lease.take();
+        result.map(|_| ())
     }
 
-    async fn selection_async(
+    #[cfg(all(feature = "uac2", target_os = "android"))]
+    pub(crate) fn shutdown_if(
         &self,
-        preferred_sample_rate: Option<u32>,
-    ) -> Result<EngineSelection, String> {
-        let high_res_mode = self.state.lock().high_res_mode;
-        let capability_snapshot = self
-            .capability_snapshot_async(preferred_sample_rate)
-            .await?;
-        Ok(selection_from_snapshot(capability_snapshot, high_res_mode))
+        should_close: impl FnOnce(Option<&AudioEngineHandle>) -> bool,
+    ) -> Result<bool, String> {
+        let _gate = self.init_gate.lock();
+        self.close_output(should_close)
     }
 
-    async fn capability_snapshot_async(
-        &self,
-        preferred_sample_rate: Option<u32>,
-    ) -> Result<AudioCapabilitySnapshot, String> {
-        let capability_hint = self.state.lock().capability_snapshot.clone();
-        tokio::task::spawn_blocking(move || {
-            detect_capabilities_blocking(preferred_sample_rate, capability_hint)
-        })
-        .await
-        .map_err(|error| format!("Audio capability detection task failed: {}", error))
-    }
-
-    async fn ensure_rust_engine_async(
+    pub(crate) fn ensure_rust_engine_and_read<T>(
         &self,
         preferred_sample_rate: Option<u32>,
         excluded_strategies: Vec<OutputStrategy>,
         resolved_dsd_mode: Option<DsdOutputMode>,
-    ) -> Result<(), String> {
-        let _gate = self.init_gate.lock().await;
-        let selection = self.selection_async(preferred_sample_rate).await?;
+        read: impl FnOnce(&AudioEngineHandle) -> T,
+    ) -> Result<T, String> {
+        let _gate = self.init_gate.lock();
+        if !self.try_claim_output() {
+            return Err(OutputLease::BUSY.into());
+        }
+        let selection = self.selection(preferred_sample_rate)?;
 
         if selection.engine != AudioEngine::Rust {
             self.state.lock().current = Some(AudioEngine::Default);
@@ -336,10 +346,13 @@ impl EngineManager {
         }
 
         let allow_dap_native = selection.high_res_mode;
-        let dap_bit_perfect_enabled = self.state.lock().dap_bit_perfect_enabled;
+        let dap_bit_perfect_enabled = self.get_dap_bit_perfect_enabled();
         let audio_api_preference = self.state.lock().audio_api_preference;
-        let desired_signature =
-            desired_output_signature_for_dsd_mode(preferred_sample_rate, resolved_dsd_mode);
+        let desired_signature = desired_output_signature_for_dsd_mode(
+            preferred_sample_rate,
+            resolved_dsd_mode,
+            &self.engine_state,
+        );
         let desired_payload_mode = desired_payload_mode(resolved_dsd_mode);
         {
             let mut state = self.state.lock();
@@ -418,7 +431,7 @@ impl EngineManager {
 
             if should_reuse {
                 state.current = Some(AudioEngine::Rust);
-                return Ok(());
+                return Ok(read(state.rust_handle.as_ref().unwrap()));
             }
         }
 
@@ -429,74 +442,62 @@ impl EngineManager {
         };
 
         if let Some(handle) = previous_handle {
-            tokio::task::spawn_blocking(move || handle.shutdown())
-                .await
-                .map_err(|error| format!("Existing engine shutdown task failed: {}", error))??;
+            handle.shutdown()?;
         }
 
-        #[cfg(all(feature = "uac2", target_os = "android"))]
-        crate::uac2::force_release_usb_session();
-
-        let new_handle = tokio::task::spawn_blocking(move || {
-            create_audio_engine(
-                preferred_sample_rate,
-                allow_dap_native,
-                dap_bit_perfect_enabled,
-                excluded_strategies,
-                audio_api_preference,
-                resolved_dsd_mode,
-            )
-        })
-        .await
-        .map_err(|error| format!("Rust engine initialization task failed: {}", error))??;
-
-        let mut state = self.state.lock();
-        state.install_rust_handle(new_handle)?;
-        if let Some(volume) =
-            crate::state::take_pending_volume().or_else(|| Some(crate::state::last_volume()))
-        {
-            if let Some(handle) = state.rust_handle.as_ref() {
-                let _ = handle.set_volume(volume);
-            }
-        }
-        if let Some((enabled, duration_secs, curve)) = crate::state::take_pending_crossfade() {
-            if let Some(handle) = state.rust_handle.as_ref() {
-                let _ = handle.set_crossfade(enabled, duration_secs);
-                let _ = handle.set_crossfade_curve(curve);
-            }
-        }
-        if let Some((enabled, preamp_db, specs)) = crate::state::take_pending_equalizer() {
-            if let Some(handle) = state.rust_handle.as_ref() {
-                let _ = handle.set_equalizer(enabled, preamp_db, specs);
-            }
-        }
-        if let Some(level) = crate::state::take_pending_crossfeed() {
-            if let Some(handle) = state.rust_handle.as_ref() {
-                let _ =
-                    handle.set_crossfeed(crate::audio::crossfeed::CrossfeedLevel::from_u8(level));
-            }
-        }
-        Ok(())
+        let new_handle = open_audio_engine(
+            preferred_sample_rate,
+            allow_dap_native,
+            dap_bit_perfect_enabled,
+            excluded_strategies,
+            audio_api_preference,
+            resolved_dsd_mode,
+            Arc::clone(&self.engine_state),
+        )?;
+        self.install_rust_handle(new_handle, read)
     }
 
-    async fn shutdown_async(&self) -> Result<(), String> {
-        let _gate = self.init_gate.lock().await;
+    pub(crate) fn install_rust_handle<T>(
+        &self,
+        new_handle: AudioEngineHandle,
+        read: impl FnOnce(&AudioEngineHandle) -> T,
+    ) -> Result<T, String> {
+        // If an initial command fails, the guard drops before the new handle
+        // joins its thread. Readers must not wait for native output teardown.
+        let mut state = self.state.lock();
+        self.engine_state.restore_output_settings(&new_handle)?;
+        if state.repeat_one {
+            new_handle.set_repeat_one(true)?;
+        }
+        state.current = Some(AudioEngine::Rust);
+        state.rust_handle = Some(new_handle);
+        Ok(read(state.rust_handle.as_ref().unwrap()))
+    }
+
+    fn close_output(
+        &self,
+        should_close: impl FnOnce(Option<&AudioEngineHandle>) -> bool,
+    ) -> Result<bool, String> {
         let previous_handle = {
             let mut state = self.state.lock();
+            if !should_close(state.rust_handle.as_ref()) {
+                return Ok(false);
+            }
             state.current = None;
             state.rust_handle.take()
         };
 
         if let Some(handle) = previous_handle {
-            tokio::task::spawn_blocking(move || handle.shutdown())
-                .await
-                .map_err(|error| format!("Rust engine shutdown task failed: {}", error))??;
+            handle.shutdown()?;
         }
 
-        #[cfg(all(feature = "uac2", target_os = "android"))]
-        crate::uac2::force_release_usb_session();
+        Ok(true)
+    }
+}
 
-        Ok(())
+impl Drop for EngineManager {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
     }
 }
 
@@ -559,7 +560,7 @@ fn merge_android_device_profile(mut snapshot: AudioCapabilitySnapshot) -> AudioC
     snapshot.normalize()
 }
 
-fn detect_capabilities_blocking(
+fn detect_capabilities(
     preferred_sample_rate: Option<u32>,
     capability_hint: AudioCapabilitySnapshot,
 ) -> AudioCapabilitySnapshot {
@@ -636,10 +637,14 @@ mod tests {
         let mut latest_commands = None;
         for rate in [44_100, 48_000] {
             let (handle, commands) = AudioEngineHandle::without_output_for_test(rate);
-            manager.state.lock().install_rust_handle(handle).unwrap();
+            manager.install_rust_handle(handle, |_| ()).unwrap();
             manager
                 .with_rust_handle(|handle| handle.play("track.wav".into()))
                 .unwrap();
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(AudioCommand::SetVolume { volume: 1.0 })
+            ));
             assert!(matches!(
                 commands.try_recv(),
                 Ok(AudioCommand::SetRepeatOne { enabled: true })
@@ -653,7 +658,11 @@ mod tests {
             Ok(AudioCommand::SetRepeatOne { enabled: false })
         ));
         let (handle, commands) = AudioEngineHandle::without_output_for_test(96_000);
-        manager.state.lock().install_rust_handle(handle).unwrap();
+        manager.install_rust_handle(handle, |_| ()).unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(AudioCommand::SetVolume { volume: 1.0 })
+        ));
         assert!(commands.try_recv().is_err());
     }
 

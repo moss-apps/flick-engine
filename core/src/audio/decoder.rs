@@ -346,32 +346,98 @@ fn peek_decoded_layout(
     peeked
 }
 
-/// Lowercased, ogg-normalized extension hint derived from an HTTP URL's path
-/// (query string stripped, so auth params never leak into the hint).
-fn url_hint_ext(url: &str) -> String {
-    let no_query = url.split('?').next().unwrap_or(url);
-    let after_slash = no_query.rsplit('/').next().unwrap_or(no_query);
-    let raw_ext = match after_slash.rfind('.') {
-        Some(i) => after_slash[i + 1..].to_ascii_lowercase(),
-        None => String::new(),
-    };
-    normalize_ogg_hint(&raw_ext).to_string()
+/// Last component of the path, excluding userinfo, query and fragment.
+fn url_file_name(url: &str) -> Option<&str> {
+    let base = url.split(['?', '#']).next()?;
+    let (_, authority_and_path) = base.split_once("://")?;
+    let (_, path) = authority_and_path.split_once('/')?;
+    path.rsplit('/').next().filter(|name| !name.is_empty())
 }
 
-/// Path-only label for an HTTP URL (query stripped) — used as a synthetic
-/// SourceInfo.path for decoder thread naming. Avoids leaking auth tokens.
+/// Lowercased, ogg-normalized extension hint derived from an HTTP URL's path.
+fn url_hint_ext(url: &str) -> String {
+    let extension = url_file_name(url)
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    normalize_ogg_hint(&extension).to_string()
+}
+
+/// Path-only label for an HTTP URL, used as the synthetic SourceInfo.path.
 fn url_label(url: &str) -> String {
-    let no_query = url.split('?').next().unwrap_or(url);
-    match no_query.rfind('/') {
-        Some(i) => {
-            let name = &no_query[i + 1..];
-            if name.is_empty() {
-                "http-stream".to_string()
-            } else {
-                name.to_string()
-            }
+    url_file_name(url).unwrap_or("http-stream").to_string()
+}
+
+/// A probe positioned at the first packet needed for a track-relative range.
+/// The seek does not depend on the negotiated output and may perform HTTP I/O.
+pub(crate) struct PositionedProbe {
+    probe: ProbeResult,
+    range: PlaybackRange,
+    duration_secs: f64,
+    position_secs: f64,
+    decode_start: u64,
+    decode_end: Option<u64>,
+    current_frame: u64,
+}
+
+impl PositionedProbe {
+    pub(crate) fn new(
+        mut probe: ProbeResult,
+        start_position_secs: Option<f64>,
+        range: PlaybackRange,
+    ) -> Result<Self, DecoderError> {
+        let range = range.validate().map_err(DecoderError::DecodingFailed)?;
+        let source_rate = probe.source_info.original_sample_rate;
+        let start_frame = seconds_to_frame(range.start_secs, source_rate);
+        let end_frame = range.end_secs.map(|end| seconds_to_frame(end, source_rate));
+        let file_end = (probe.source_info.duration_secs > 0.0)
+            .then(|| seconds_to_frame(probe.source_info.duration_secs, source_rate));
+        let duration_end = match (end_frame, file_end) {
+            (Some(end), Some(eof)) => Some(end.min(eof)),
+            (end, eof) => end.or(eof),
+        };
+        let duration_secs = duration_end
+            .map(|end| end.saturating_sub(start_frame) as f64 / source_rate as f64)
+            .unwrap_or(0.0);
+        let mut position_secs = start_position_secs.unwrap_or(0.0).max(0.0);
+        if duration_end.is_some() {
+            position_secs = position_secs.min(duration_secs);
         }
-        None => no_query.to_string(),
+        let decode_start = start_frame.saturating_add(seconds_to_frame(position_secs, source_rate));
+        // Open-ended tracks run to EOF. A seek to the known end is empty.
+        let decode_end = if duration_end.is_some() && position_secs >= duration_secs {
+            duration_end
+        } else {
+            end_frame
+        };
+        let current_frame = if decode_start > 0 && decode_end.is_none_or(|end| decode_start < end) {
+            let seek_to = SeekTo::Time {
+                time: Time::try_from_secs_f64(decode_start as f64 / source_rate as f64)
+                    .ok_or_else(|| DecoderError::DecodingFailed("Invalid seek time".into()))?,
+                track_id: Some(probe.track_id),
+            };
+            let seeked = probe
+                .format
+                .seek(SeekMode::Accurate, seek_to)
+                .map_err(|error| DecoderError::DecodingFailed(format!("Seek failed: {error}")))?;
+            probe.decoder.reset();
+            timestamp_to_frame(seeked.actual_ts, probe.time_base, source_rate)
+        } else {
+            0
+        };
+        Ok(Self {
+            probe,
+            range,
+            duration_secs,
+            position_secs,
+            decode_start,
+            decode_end,
+            current_frame,
+        })
+    }
+
+    pub(crate) fn source_info(&self) -> &SourceInfo {
+        &self.probe.source_info
     }
 }
 
@@ -439,69 +505,41 @@ impl DecoderThread {
 
     /// Spawn a decoder thread using a probe result that has already been created.
     pub fn spawn_from_probe_result(
-        mut probe_result: ProbeResult,
+        probe_result: ProbeResult,
         output_sample_rate: u32,
         output_channels: usize,
         start_position_secs: Option<f64>,
         range: PlaybackRange,
     ) -> Result<(AudioSource, Self), DecoderError> {
-        let range = range.validate().map_err(DecoderError::DecodingFailed)?;
-        let path = probe_result.source_info.path.clone();
+        let positioned = PositionedProbe::new(probe_result, start_position_secs, range)?;
+        Self::spawn_from_positioned_probe(positioned, output_sample_rate, output_channels)
+    }
+
+    pub(crate) fn spawn_from_positioned_probe(
+        positioned: PositionedProbe,
+        output_sample_rate: u32,
+        output_channels: usize,
+    ) -> Result<(AudioSource, Self), DecoderError> {
+        let PositionedProbe {
+            probe: probe_result,
+            range,
+            duration_secs,
+            position_secs,
+            decode_start,
+            decode_end,
+            current_frame,
+        } = positioned;
         let mut source_info = probe_result.source_info.clone();
-        let source_rate = source_info.original_sample_rate;
-        let start_frame = seconds_to_frame(range.start_secs, source_rate);
-        let end_frame = range.end_secs.map(|end| seconds_to_frame(end, source_rate));
-        let file_end = (source_info.duration_secs > 0.0)
-            .then(|| seconds_to_frame(source_info.duration_secs, source_rate));
-        let duration_end = match (end_frame, file_end) {
-            (Some(end), Some(eof)) => Some(end.min(eof)),
-            (end, eof) => end.or(eof),
-        };
-        let duration_frames = duration_end.map(|end| end.saturating_sub(start_frame));
         source_info.range = range;
-        source_info.duration_secs = duration_frames
-            .map(|frames| frames as f64 / source_rate as f64)
-            .unwrap_or(0.0);
+        source_info.duration_secs = duration_secs;
         source_info.source_channels = source_info.channels;
-        source_info.resampled = source_rate != output_sample_rate;
+        source_info.resampled = source_info.original_sample_rate != output_sample_rate;
         source_info.remixed = source_info.channels != output_channels;
         source_info.output_sample_rate = output_sample_rate;
         source_info.channels = output_channels;
         source_info.total_samples = (source_info.duration_secs * output_sample_rate as f64).round()
             as u64
             * output_channels as u64;
-
-        let mut position_secs = start_position_secs.unwrap_or(0.0).max(0.0);
-        if duration_frames.is_some() {
-            position_secs = position_secs.min(source_info.duration_secs);
-        }
-        let decode_start = start_frame.saturating_add(seconds_to_frame(position_secs, source_rate));
-        // An open-ended track must really run to EOF, not truncate playback to
-        // a container's duration estimate. A seek to the known end is empty.
-        let decode_end = if duration_frames.is_some() && position_secs >= source_info.duration_secs
-        {
-            duration_end
-        } else {
-            end_frame
-        };
-
-        // Resolve the starting packet before accepting a prepared play. A
-        // failed file/HTTP seek must return an error without starting audio.
-        let current_frame = if decode_start > 0 && decode_end.is_none_or(|end| decode_start < end) {
-            let seek_to = SeekTo::Time {
-                time: Time::try_from_secs_f64(decode_start as f64 / source_rate as f64)
-                    .ok_or_else(|| DecoderError::DecodingFailed("Invalid seek time".into()))?,
-                track_id: Some(probe_result.track_id),
-            };
-            let seeked = probe_result
-                .format
-                .seek(SeekMode::Accurate, seek_to)
-                .map_err(|error| DecoderError::DecodingFailed(format!("Seek failed: {error}")))?;
-            probe_result.decoder.reset();
-            timestamp_to_frame(seeked.actual_ts, probe_result.time_base, source_rate)
-        } else {
-            0
-        };
 
         // Create the source and producer
         let (source, producer) = AudioSource::new(source_info);
@@ -511,7 +549,7 @@ impl DecoderThread {
 
         // Spawn the decoder thread
         let handle = thread::Builder::new()
-            .name(format!("decoder-{}", path.display()))
+            .name(format!("decoder-{}", source.info.path.display()))
             .spawn(move || {
                 decode_thread(
                     probe_result,
@@ -993,6 +1031,22 @@ impl SeekContext {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn http_source_label_and_hint_exclude_authority_query_and_fragment() {
+        let url = "https://user:secret@example.test/music/track.WAV?token=secret#secret";
+        assert_eq!(url_label(url), "track.WAV");
+        assert_eq!(url_hint_ext(url), "wav");
+        assert_eq!(url_hint_ext("https://example.test/track.OGA#secret"), "ogg");
+        for url in [
+            "https://user:secret@example.test?token=secret",
+            "https://user:secret@example.test/#secret",
+            "https://user:secret@example.test/music/",
+        ] {
+            assert_eq!(url_label(url), "http-stream");
+            assert!(url_hint_ext(url).is_empty());
+        }
+    }
 
     static FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
 

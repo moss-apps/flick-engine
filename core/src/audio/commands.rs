@@ -1,7 +1,6 @@
 //! Command definitions for audio engine control.
 //!
-//! Commands are sent from Dart through lock-free channels to avoid
-//! blocking the audio thread.
+//! Commands are sent through channels to avoid blocking the audio callback.
 
 use crate::audio::decoder_handle::DecoderHandle;
 use crate::audio::equalizer::EqBandSpec;
@@ -25,6 +24,13 @@ pub enum AudioCommand {
     QueueNextPrepared {
         source: AudioSource,
         decoder_handle: DecoderHandle,
+    },
+    /// Acknowledge whether the prepared successor was installed. False means
+    /// Repeat One rejected it; readiness is still a separate event.
+    QueueNextPreparedWithAck {
+        source: AudioSource,
+        decoder_handle: DecoderHandle,
+        completed: crossbeam_channel::Sender<bool>,
     },
     /// Pause playback (maintains position), acknowledging output suspension.
     Pause {

@@ -3,7 +3,9 @@
 //! The engine manages the audio output stream, handles commands from Dart,
 //! and coordinates decoding, resampling, and crossfading.
 
+use crate::audio::manager::OutputLease;
 use crate::dev_eprintln;
+use crate::state::EngineState;
 
 use crate::audio::commands::{AudioCommand, AudioEvent, PlaybackProgress, PlaybackState};
 use crate::audio::convolver::Convolver;
@@ -53,6 +55,7 @@ use oboe::{
 };
 use parking_lot::Mutex;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -60,10 +63,6 @@ use std::thread;
 
 pub static XRUN_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Global 432 Hz tuning override. When enabled the engine leaves bit-perfect
-/// passthrough and runs the DSP path at 432/440 speed. This is experimental
-/// and intentionally breaks strict bit-perfect delivery.
-pub static TUNING_432HZ_ENABLED: AtomicBool = AtomicBool::new(false);
 const TUNING_432HZ_RATIO: f32 = 432.0 / 440.0;
 
 /// Maximum linear volume slider value. Extended-volume boost (200 %) is
@@ -75,8 +74,9 @@ pub const MAX_VOLUME: f32 = 2.0;
 /// that API first, with `Unspecified` as a safety net so audio still plays if the
 /// chosen API is unavailable (e.g. AAudio on API 26). Bluetooth always defers to
 /// Oboe's default since exclusive mode is wrong for the mixer path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum AudioApiPreference {
+    #[default]
     Auto,
     AAudio,
     OpenSLES,
@@ -213,6 +213,8 @@ pub(crate) struct ManagedOutputStats {
 /// Progress and diagnostics use atomics. Mutable render state is protected by
 /// non-blocking callback locks; control-side contention must be kept out of it.
 pub struct AudioCallbackData {
+    /// Engine-owned state shared with the handle and command thread.
+    engine_state: Arc<EngineState>,
     /// Volume level (0.0 to 1.0)
     volume: std::sync::atomic::AtomicU32, // Using AtomicU32 for f32 bit pattern
     /// Playback speed (0.5 to 2.0)
@@ -429,12 +431,31 @@ fn scratch_buffer_size(sample_rate: u32, channels: usize, dsd_mode: EngineDsdMod
 }
 
 impl AudioCallbackData {
+    #[allow(dead_code)] // used by tests and uac2 test harnesses; engine creation uses new_with_state
     pub(crate) fn new(
         sample_rate: u32,
         channels: usize,
         finished_tracks: Sender<FinishedTrack>,
         pipeline_mode: PipelineMode,
         engine_dsd_mode: EngineDsdMode,
+    ) -> Self {
+        Self::new_with_state(
+            sample_rate,
+            channels,
+            finished_tracks,
+            pipeline_mode,
+            engine_dsd_mode,
+            Arc::new(EngineState::new()),
+        )
+    }
+
+    pub(crate) fn new_with_state(
+        sample_rate: u32,
+        channels: usize,
+        finished_tracks: Sender<FinishedTrack>,
+        pipeline_mode: PipelineMode,
+        engine_dsd_mode: EngineDsdMode,
+        engine_state: Arc<EngineState>,
     ) -> Self {
         // Pre-allocate mix buffers for 1 second of audio — large enough
         // for any platform's output callback (cpal can deliver up to 8k
@@ -447,7 +468,7 @@ impl AudioCallbackData {
         // Speed buffer needs to be larger to handle 2x speed (need 2x input for 1x output)
         let speed_buffer_size = buffer_size * 3;
 
-        let tuning_enabled = TUNING_432HZ_ENABLED.load(Ordering::Relaxed);
+        let tuning_enabled = engine_state.tuning_432hz_enabled();
         let initial_speed = if tuning_enabled {
             TUNING_432HZ_RATIO
         } else {
@@ -455,6 +476,7 @@ impl AudioCallbackData {
         };
 
         Self {
+            engine_state,
             volume: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             playback_speed: std::sync::atomic::AtomicU32::new(initial_speed.to_bits()),
             paused: AtomicBool::new(false),
@@ -540,6 +562,10 @@ impl AudioCallbackData {
             dsp_burst_frames_cap: AtomicUsize::new((buffer_size / channels.max(1)).max(1)),
             visualizer: VisualizerTap::new(sample_rate, channels),
         }
+    }
+
+    pub(crate) fn engine_state(&self) -> &EngineState {
+        &self.engine_state
     }
 
     /// Payload format the live engine consumes: native DSD bytes, DoP
@@ -1136,13 +1162,15 @@ impl AudioCallbackData {
             && !replaygain
     }
 
-    /// Whether crossfade may run. Crossfade requires the DSP path (not
-    /// passthrough) AND must be suppressed under 432 Hz tuning, because the
-    /// crossfade mix branch bypasses the speed resampler and would emit audio
-    /// at the wrong pitch while the engine is pinned to 432/440.
+    /// Whether crossfade may run. Raw DSD and passthrough bypass the mixer.
+    /// The crossfade mix also bypasses the speed resampler, so it must be
+    /// suppressed under 432 Hz tuning.
     #[inline]
     pub fn is_crossfade_allowed(&self) -> bool {
-        !self.is_passthrough() && !self.tuning_432hz_enabled.load(Ordering::Relaxed)
+        self.engine_dsd_mode() == EngineDsdMode::Pcm
+            && !self.is_dop()
+            && !self.is_passthrough()
+            && !self.tuning_432hz_enabled.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -1204,7 +1232,7 @@ impl AudioCallbackData {
             let base_mode = self.base_pipeline_mode.load(Ordering::Relaxed);
             self.pipeline_mode.store(base_mode, Ordering::Relaxed);
         }
-        self.set_dop_wire_silence(active);
+        self.set_dop_wire_silence(active && self.engine_dsd_mode() != EngineDsdMode::Native);
     }
 
     pub fn reconfigure_sample_rate(&self, sample_rate: u32) {
@@ -1300,6 +1328,9 @@ pub struct AudioEngineHandle {
     /// Audio thread handle, joined on shutdown to ensure the
     /// output stream is released before a new engine opens one.
     _audio_thread: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// A direct caller owns its own reservation; managed handles use the
+    /// manager's reservation, which survives output replacement.
+    output_lease: Mutex<Option<OutputLease>>,
 }
 
 // AudioEngineHandle is Send + Sync because it only contains Arc, channels, and atomics
@@ -1308,7 +1339,7 @@ unsafe impl Sync for AudioEngineHandle {}
 
 impl AudioEngineHandle {
     #[cfg(test)]
-    pub(super) fn without_output_for_test(sample_rate: u32) -> (Self, Receiver<AudioCommand>) {
+    pub(crate) fn without_output_for_test(sample_rate: u32) -> (Self, Receiver<AudioCommand>) {
         let (command_tx, command_rx) = bounded(8);
         let (_, event_rx) = bounded(8);
         let (finished_tx, _) = bounded(8);
@@ -1347,6 +1378,7 @@ impl AudioEngineHandle {
             decoders: Arc::default(),
             shutdown: Arc::default(),
             _audio_thread: Mutex::new(None),
+            output_lease: Mutex::new(None),
         };
         (handle, command_rx)
     }
@@ -1367,6 +1399,16 @@ impl AudioEngineHandle {
             .lock()
             .as_ref()
             .is_some_and(|handle| !handle.is_finished())
+    }
+
+    /// Keep a cheap identity for a prepared operation without keeping the
+    /// old stream or callback buffers alive across reconfiguration.
+    pub(crate) fn instance_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
+    pub(crate) fn matches_instance(&self, token: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.shutdown, token)
     }
 
     /// Play a track.
@@ -1407,6 +1449,20 @@ impl AudioEngineHandle {
             source,
             decoder_handle,
         })
+    }
+
+    pub(crate) fn queue_next_prepared_with_ack(
+        &self,
+        source: AudioSource,
+        decoder_handle: DecoderHandle,
+    ) -> Result<Receiver<bool>, String> {
+        let (completed, completion) = bounded(1);
+        self.send_command(AudioCommand::QueueNextPreparedWithAck {
+            source,
+            decoder_handle,
+            completed,
+        })?;
+        Ok(completion)
     }
 
     /// Queue pause. Wait for completion outside the manager lock so synchronous
@@ -1679,24 +1735,22 @@ impl AudioEngineHandle {
     }
 
     pub fn get_current_source(&self) -> Option<SourceIdentity> {
+        self.with_active_source(AudioSource::identity)
+    }
+
+    /// Snapshot the active source's identity and immutable format metadata for
+    /// diagnostics polling.
+    pub fn active_source_diagnostics(&self) -> Option<(SourceIdentity, SourceInfo)> {
+        self.with_active_source(|source| (source.identity(), source.info.clone()))
+    }
+
+    pub(crate) fn with_active_source<T>(&self, read: impl FnOnce(&AudioSource) -> T) -> Option<T> {
         let sources = self.callback_data.sources.lock();
         progress_source(
             self.callback_data.crossfade_active.load(Ordering::Relaxed),
             &sources,
         )
-        .map(AudioSource::identity)
-    }
-
-    /// Snapshot the active source's identity and immutable format metadata for
-    /// diagnostics polling. This takes the source lock on the caller thread
-    /// only; the audio callback is unaffected.
-    pub fn active_source_diagnostics(&self) -> Option<(SourceIdentity, SourceInfo)> {
-        let sources = self.callback_data.sources.lock();
-        let source = progress_source(
-            self.callback_data.crossfade_active.load(Ordering::Relaxed),
-            &sources,
-        )?;
-        Some((source.identity(), source.info.clone()))
+        .map(read)
     }
 
     pub fn has_queued_next(&self) -> bool {
@@ -1728,6 +1782,10 @@ impl AudioEngineHandle {
         &self.output_runtime
     }
 
+    pub(crate) fn report_pcm_requested_rate(&mut self, rate: u32) {
+        self.output_runtime.requested_sample_rate = rate;
+    }
+
     /// Refresh DSD runtime metadata after track negotiation, including when an
     /// existing handle is reused across tracks. Passing `source_rate = None`
     /// clears track-specific DSD claims for PCM playback.
@@ -1735,7 +1793,7 @@ impl AudioEngineHandle {
         &mut self,
         source_rate: Option<u32>,
         requested: Option<crate::audio::dsd_engine::dsd::DsdOutputMode>,
-        excluded_strategies: &[OutputStrategy],
+        dop_fallback: Option<crate::state::DopFallback>,
     ) {
         let Some(source_rate) = source_rate else {
             self.output_runtime.dsd_source_rate = None;
@@ -1781,7 +1839,10 @@ impl AudioEngineHandle {
                 }),
             _ => {
                 if self.output_runtime.direct_usb_active
-                    && crate::state::current_dsd_source_channels()
+                    && self
+                        .callback_data
+                        .engine_state()
+                        .current_dsd_source_channels()
                         .is_some_and(|channels| channels > 2)
                 {
                     "usb-pcm-folddown".to_string()
@@ -1798,11 +1859,11 @@ impl AudioEngineHandle {
         self.output_runtime.dsd_requested_mode =
             requested.map(|mode| crate::state::dsd_output_mode_label(mode).to_string());
         self.output_runtime.dsd_fallback_reason = requested.and_then(|mode| {
-            crate::state::dsd_fallback_reason(
+            crate::state::dsd_delivery_fallback_reason(
                 mode,
                 Some(effective_mode),
                 Some(&transport),
-                excluded_strategies,
+                dop_fallback,
             )
             .map(str::to_string)
         });
@@ -1827,17 +1888,46 @@ impl AudioEngineHandle {
 
     /// Shutdown the engine.
     pub fn shutdown(&self) -> Result<(), String> {
-        self.shutdown.store(true, Ordering::Release);
-        self.send_command(AudioCommand::Shutdown)
-            .inspect_err(|e| {
-                log::warn!("Failed to send Shutdown command: {}", e);
-            })
-            .ok();
-        if let Some(handle) = self._audio_thread.lock().take() {
+        let mut audio_thread = self._audio_thread.lock();
+        if let Some(handle) = audio_thread.take() {
+            self.shutdown.store(true, Ordering::Release);
+            // Wake the command thread if it's blocked waiting for input.
+            let _ = self.send_command(AudioCommand::Shutdown);
             let _ = handle.join();
         }
+        self.output_lease.lock().take();
         Ok(())
     }
+}
+
+impl Drop for AudioEngineHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+/// Open a standalone low-level playback output and reserve it until shutdown.
+pub fn create_audio_engine(
+    preferred_sample_rate: Option<u32>,
+    allow_dap_native: bool,
+    dap_bit_perfect_enabled: bool,
+    excluded_strategies: Vec<OutputStrategy>,
+    audio_api_pref: AudioApiPreference,
+    resolved_dsd_mode: Option<crate::audio::dsd_engine::dsd::DsdOutputMode>,
+    engine_state: Arc<EngineState>,
+) -> Result<AudioEngineHandle, String> {
+    let lease = OutputLease::try_acquire().ok_or(OutputLease::BUSY)?;
+    let mut handle = open_audio_engine(
+        preferred_sample_rate,
+        allow_dap_native,
+        dap_bit_perfect_enabled,
+        excluded_strategies,
+        audio_api_pref,
+        resolved_dsd_mode,
+        engine_state,
+    )?;
+    *handle.output_lease.get_mut() = Some(lease);
+    Ok(handle)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1855,13 +1945,14 @@ fn device_supports_sample_rate(device: &cpal::Device, channels: u16, sample_rate
 
 #[cfg(not(target_os = "android"))]
 pub fn desired_output_signature(preferred_sample_rate: Option<u32>) -> String {
-    desired_output_signature_for_dsd_mode(preferred_sample_rate, None)
+    desired_output_signature_for_dsd_mode(preferred_sample_rate, None, &EngineState::new())
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn desired_output_signature_for_dsd_mode(
     preferred_sample_rate: Option<u32>,
     _resolved_dsd_mode: Option<crate::audio::dsd_engine::dsd::DsdOutputMode>,
+    _engine_state: &EngineState,
 ) -> String {
     format!(
         "native-shared:{}",
@@ -1873,13 +1964,14 @@ pub fn desired_output_signature_for_dsd_mode(
 ///
 /// The actual cpal stream runs in a dedicated thread.
 #[cfg(not(target_os = "android"))]
-pub fn create_audio_engine(
+pub(super) fn open_audio_engine(
     preferred_sample_rate: Option<u32>,
     _allow_dap_native: bool,
     _dap_bit_perfect_enabled: bool,
     _excluded_strategies: Vec<OutputStrategy>,
     audio_api_pref: AudioApiPreference,
     _resolved_dsd_mode: Option<crate::audio::dsd_engine::dsd::DsdOutputMode>,
+    engine_state: Arc<EngineState>,
 ) -> Result<AudioEngineHandle, String> {
     // Get the default audio device
     let host = cpal::default_host();
@@ -1915,12 +2007,13 @@ pub fn create_audio_engine(
     let (finished_tx, finished_rx) = bounded(32);
 
     // Create shared data. Desktop/cpal output is never a DSD carrier.
-    let callback_data = Arc::new(AudioCallbackData::new(
+    let callback_data = Arc::new(AudioCallbackData::new_with_state(
         target_sample_rate,
         channels,
         finished_tx,
         PipelineMode::Dsp,
         EngineDsdMode::Pcm,
+        Arc::clone(&engine_state),
     ));
     let callback_data_clone = Arc::clone(&callback_data);
 
@@ -2011,10 +2104,14 @@ pub fn create_audio_engine(
         state,
         sample_rate: target_sample_rate,
         channels,
-        output_signature: desired_output_signature(Some(target_sample_rate)),
+        output_signature: desired_output_signature_for_dsd_mode(
+            Some(target_sample_rate),
+            None,
+            &engine_state,
+        ),
         output_runtime: AudioOutputRuntimeState {
             strategy: OutputStrategy::MixerMatched.as_str().to_string(),
-            requested_sample_rate: target_sample_rate,
+            requested_sample_rate: preferred_sample_rate.unwrap_or(sample_rate),
             actual_sample_rate: target_sample_rate,
             resampler_active: false,
             passthrough_allowed: false,
@@ -2033,6 +2130,7 @@ pub fn create_audio_engine(
         decoders,
         shutdown,
         _audio_thread: parking_lot::Mutex::new(Some(audio_thread)),
+        output_lease: Mutex::new(None),
     })
 }
 
@@ -2047,38 +2145,41 @@ pub(crate) const ANDROID_DIRECT_SCRATCH_FRAMES: usize =
     ANDROID_DIRECT_SCRATCH_SAMPLES / ANDROID_DIRECT_CHANNELS;
 
 #[cfg(target_os = "android")]
-pub fn desired_output_signature(preferred_sample_rate: Option<u32>) -> String {
-    let mode = crate::state::current_dsd_track_rate()
-        .map(|_| crate::state::effective_dsd_output_mode(crate::state::current_dsd_output_mode()));
-    desired_output_signature_for_dsd_mode(preferred_sample_rate, mode)
+pub fn desired_output_signature(
+    preferred_sample_rate: Option<u32>,
+    engine_state: &EngineState,
+) -> String {
+    let mode = engine_state
+        .current_dsd_track_rate()
+        .map(|_| engine_state.effective_dsd_output_mode(engine_state.current_dsd_output_mode()));
+    desired_output_signature_for_dsd_mode(preferred_sample_rate, mode, engine_state)
 }
 
 #[cfg(target_os = "android")]
 pub fn desired_output_signature_for_dsd_mode(
     preferred_sample_rate: Option<u32>,
     resolved_dsd_mode: Option<crate::audio::dsd_engine::dsd::DsdOutputMode>,
+    engine_state: &EngineState,
 ) -> String {
     #[cfg(feature = "uac2")]
     if let Some(signature) = android_direct_output_signature(preferred_sample_rate) {
-        if let Some(rate) = direct_usb_decimated_dsd_rate() {
+        if let Some(rate) = direct_usb_decimated_dsd_rate(engine_state) {
             return format!("{}:dsd-pcm:{}", signature, rate);
         }
         return signature;
     }
 
     let dsd_suffix = match resolved_dsd_mode {
-        Some(crate::audio::dsd_engine::dsd::DsdOutputMode::Native) => {
-            crate::state::current_dsd_track_rate()
-                .and_then(crate::audio::dsd_engine::dsd::DsdRate::from_sample_rate)
-                .map(|rate| format!(":dsd-native:{}", rate.byte_rate()))
-                .unwrap_or_default()
-        }
-        Some(crate::audio::dsd_engine::dsd::DsdOutputMode::Dop) => {
-            crate::state::current_dsd_track_rate()
-                .and_then(crate::audio::dsd_engine::dsd::DsdRate::from_sample_rate)
-                .map(|rate| format!(":dsd-dop:{}", rate.dop_carrier_rate()))
-                .unwrap_or_default()
-        }
+        Some(crate::audio::dsd_engine::dsd::DsdOutputMode::Native) => engine_state
+            .current_dsd_track_rate()
+            .and_then(crate::audio::dsd_engine::dsd::DsdRate::from_sample_rate)
+            .map(|rate| format!(":dsd-native:{}", rate.byte_rate()))
+            .unwrap_or_default(),
+        Some(crate::audio::dsd_engine::dsd::DsdOutputMode::Dop) => engine_state
+            .current_dsd_track_rate()
+            .and_then(crate::audio::dsd_engine::dsd::DsdRate::from_sample_rate)
+            .map(|rate| format!(":dsd-dop:{}", rate.dop_carrier_rate()))
+            .unwrap_or_default(),
         _ => String::new(),
     };
 
@@ -2090,10 +2191,10 @@ pub fn desired_output_signature_for_dsd_mode(
 }
 
 #[cfg(all(target_os = "android", feature = "uac2"))]
-fn direct_usb_decimated_dsd_rate() -> Option<u32> {
-    let rate = crate::state::current_dsd_track_rate()?;
+fn direct_usb_decimated_dsd_rate(engine_state: &EngineState) -> Option<u32> {
+    let rate = engine_state.current_dsd_track_rate()?;
     if android_direct_playback_format().is_some_and(|format| format.is_pcm())
-        && crate::state::effective_dsd_output_mode(crate::state::current_dsd_output_mode())
+        && engine_state.effective_dsd_output_mode(engine_state.current_dsd_output_mode())
             == crate::audio::dsd_engine::dsd::DsdOutputMode::PcmDecimation
     {
         Some(rate)
@@ -2171,8 +2272,9 @@ fn build_output_runtime_state(
     direct_usb_active: bool,
     direct_usb_verified: bool,
     excluded_strategies: &[OutputStrategy],
+    engine_state: &EngineState,
 ) -> AudioOutputRuntimeState {
-    let dsd_source_rate = crate::state::current_dsd_track_rate();
+    let dsd_source_rate = engine_state.current_dsd_track_rate();
     #[cfg(feature = "uac2")]
     let dsd_source_rate = if direct_usb_active {
         match strategy {
@@ -2180,7 +2282,7 @@ fn build_output_runtime_state(
                 android_direct_playback_format().map(|format| format.dsd_bit_rate)
             }
             OutputStrategy::DsdDoP => Some(verification.actual_rate * 16),
-            _ => direct_usb_decimated_dsd_rate(),
+            _ => direct_usb_decimated_dsd_rate(engine_state),
         }
     } else {
         dsd_source_rate
@@ -2221,7 +2323,8 @@ fn build_output_runtime_state(
                 }
             }
             OutputStrategy::UsbDirect
-                if crate::state::current_dsd_source_channels()
+                if engine_state
+                    .current_dsd_source_channels()
                     .is_some_and(|channels| channels > 2) =>
             {
                 "usb-pcm-folddown".to_string()
@@ -2233,7 +2336,7 @@ fn build_output_runtime_state(
     } else {
         (None, None)
     };
-    let requested_mode = crate::state::current_dsd_output_mode();
+    let requested_mode = engine_state.current_dsd_output_mode();
     let dsd_requested_mode =
         dsd_source_rate.map(|_| crate::state::dsd_output_mode_label(requested_mode).to_string());
     let dsd_fallback_reason = crate::state::dsd_fallback_reason(
@@ -2564,13 +2667,14 @@ fn strategy_track_info(
 }
 
 #[cfg(target_os = "android")]
-pub fn create_audio_engine(
+pub(super) fn open_audio_engine(
     preferred_sample_rate: Option<u32>,
     allow_dap_native: bool,
     dap_bit_perfect_enabled: bool,
     excluded_strategies: Vec<OutputStrategy>,
     audio_api_pref: AudioApiPreference,
     resolved_dsd_mode: Option<crate::audio::dsd_engine::dsd::DsdOutputMode>,
+    engine_state: Arc<EngineState>,
 ) -> Result<AudioEngineHandle, String> {
     let device_profile = current_device_profile();
 
@@ -2592,7 +2696,8 @@ pub fn create_audio_engine(
     // DSD transport clocks are exempt from the PCM plausibility ceiling only
     // while a DSD track is active: DSD1024 native bytes and DSD2048 DoP
     // carriers are above 3.528 MHz but are not bogus PCM headers.
-    let active_dsd_rate = crate::state::current_dsd_track_rate()
+    let active_dsd_rate = engine_state
+        .current_dsd_track_rate()
         .and_then(crate::audio::dsd_engine::dsd::DsdRate::from_sample_rate);
     let preferred_sample_rate = preferred_sample_rate.filter(|rate| {
         #[cfg(feature = "uac2")]
@@ -2616,7 +2721,7 @@ pub fn create_audio_engine(
         && device_profile.as_ref().is_some_and(|p| p.is_dap())
         && !will_attempt_usb;
     let mut requested_sample_rate = if dap_force_dsp {
-        let dsd_active = crate::state::current_dsd_track_rate().is_some();
+        let dsd_active = engine_state.current_dsd_track_rate().is_some();
         match preferred_sample_rate.filter(|&r| r > 0) {
             Some(rate) if dsd_active && rate > 48_000 => rate,
             _ => 48_000,
@@ -2775,12 +2880,13 @@ pub fn create_audio_engine(
         OutputStrategy::DsdDoP => EngineDsdMode::Dop,
         _ => EngineDsdMode::Pcm,
     };
-    let callback_data = Arc::new(AudioCallbackData::new(
+    let callback_data = Arc::new(AudioCallbackData::new_with_state(
         requested_sample_rate,
         channels,
         finished_tx,
         initial_pipeline_mode,
         initial_dsd_mode,
+        Arc::clone(&engine_state),
     ));
     let callback_data_clone = Arc::clone(&callback_data);
 
@@ -2827,6 +2933,7 @@ pub fn create_audio_engine(
         false,
         false,
         &excluded_strategies,
+        &engine_state,
     );
     let mut output_signature =
         android_output_signature_for_strategy(desired_strategy, requested_sample_rate);
@@ -2834,7 +2941,7 @@ pub fn create_audio_engine(
     #[cfg(feature = "uac2")]
     if let Some(format) = usb_format {
         let raw_dsd = !format.is_pcm();
-        let usb_dsd_pcm = direct_usb_decimated_dsd_rate().is_some();
+        let usb_dsd_pcm = direct_usb_decimated_dsd_rate(&engine_state).is_some();
         match create_android_usb_backend(
             Arc::clone(&callback_data_clone),
             event_tx_clone.clone(),
@@ -2905,10 +3012,12 @@ pub fn create_audio_engine(
                     true,
                     debug_state.clock_verification_passed,
                     &excluded_strategies,
+                    &engine_state,
                 );
                 if usb_dsd_pcm {
                     output_runtime.passthrough_allowed = false;
-                    let fold_down = crate::state::current_dsd_source_channels()
+                    let fold_down = engine_state
+                        .current_dsd_source_channels()
                         .is_some_and(|channels| channels > 2);
                     output_runtime.verification_reason = Some(if fold_down {
                         "Multichannel DSD folded to stereo PCM; DSD passthrough unavailable"
@@ -2920,6 +3029,7 @@ pub fn create_audio_engine(
                 output_signature = desired_output_signature_for_dsd_mode(
                     Some(final_sample_rate),
                     resolved_dsd_mode,
+                    &engine_state,
                 );
                 direct_usb_backend = Some(backend);
             }
@@ -2985,7 +3095,7 @@ pub fn create_audio_engine(
                     requested_sample_rate,
                     backend.transport_name()
                 );
-                crate::state::clear_dsd_native_failure();
+                engine_state.clear_dsd_native_failure();
                 final_sample_rate = requested_sample_rate;
                 callback_data.reconfigure_sample_rate(final_sample_rate);
                 callback_data.set_pipeline_mode(PipelineMode::Dop);
@@ -3000,6 +3110,7 @@ pub fn create_audio_engine(
                     false,
                     false,
                     &excluded_strategies,
+                    &engine_state,
                 );
                 output_signature = android_output_signature_for_strategy(
                     OutputStrategy::DsdNative,
@@ -3049,6 +3160,7 @@ pub fn create_audio_engine(
                     false,
                     false,
                     &excluded_strategies,
+                    &engine_state,
                 );
                 output_signature = format!("android-direct:dap-native:{}", requested_sample_rate);
                 audiotrack_backend = Some(backend);
@@ -3095,6 +3207,7 @@ pub fn create_audio_engine(
                     false,
                     false,
                     &excluded_strategies,
+                    &engine_state,
                 );
                 output_signature = format!("android-alsa:dap-native:{}", requested_sample_rate);
                 pcm_alsa_backend = Some(backend);
@@ -3178,8 +3291,10 @@ pub fn create_audio_engine(
         } else {
             callback_data.set_pipeline_mode(PipelineMode::Dsp);
         }
-        if is_dsd_dop {
-            callback_data.set_pipeline_mode(PipelineMode::Dop);
+        if is_dsd_dop && verification.bit_perfect {
+            // An idle DoP engine can start from a queued successor. Start
+            // framing at stream setup instead of requiring a preceding play.
+            callback_data.set_dop_override(true);
         }
         output_runtime = build_output_runtime_state(
             desired_shared_strategy,
@@ -3187,6 +3302,7 @@ pub fn create_audio_engine(
             false,
             false,
             &excluded_strategies,
+            &engine_state,
         );
         output_runtime.active_audio_api = Some(managed.active_audio_api.to_string());
         if desired_shared_strategy == OutputStrategy::DapNative {
@@ -3391,6 +3507,7 @@ pub fn create_audio_engine(
         decoders,
         shutdown,
         _audio_thread: parking_lot::Mutex::new(Some(audio_thread)),
+        output_lease: Mutex::new(None),
     })
 }
 
@@ -5076,6 +5193,19 @@ fn command_processing_loop(
                             &decoders,
                         );
                     }
+                    AudioCommand::QueueNextPreparedWithAck {
+                        source,
+                        decoder_handle,
+                        completed,
+                    } => {
+                        let installed = handle_queue_next_prepared(
+                            source,
+                            decoder_handle,
+                            &callback_data,
+                            &decoders,
+                        );
+                        let _ = completed.try_send(installed);
+                    }
                     AudioCommand::Pause { completed } => {
                         // When the queue has ended, the current source is
                         // empty and state is already Stopped (see the track-ended
@@ -5461,11 +5591,18 @@ fn spawn_decoder_in_range(
 /// not drop the fade/gapless queue: Dart does not re-queue after a plain
 /// replay, so losing the successor here disables the end-of-track handoff.
 /// Any real track change replaces the timeline and its successor with it.
-fn replay_keeps_successor(sources: &SourceProvider, path: &Path, range: PlaybackRange) -> bool {
-    sources
-        .current()
-        .map(|current| current.info.path == path && current.info.range == range)
-        .unwrap_or(false)
+fn replay_keeps_successor(
+    sources: &SourceProvider,
+    path: &Path,
+    range: PlaybackRange,
+    http_origin: Option<&(String, HashMap<String, String>)>,
+) -> bool {
+    sources.current().is_some_and(|current| {
+        current.info.path == path
+            && current.info.range == range
+            // HTTP paths are display labels, not unique stream identifiers.
+            && current.info.http_origin.as_ref() == http_origin
+    })
 }
 
 fn handle_play(
@@ -5487,7 +5624,7 @@ fn handle_play(
     let repeat_one = callback_data.is_repeat_one();
     {
         let mut sources = callback_data.sources.lock();
-        if replay_keeps_successor(&sources, &path, PlaybackRange::default()) {
+        if replay_keeps_successor(&sources, &path, PlaybackRange::default(), None) {
             if repeat_one {
                 // Repeat One replay must start the same track from the top,
                 // not hand off to a successor queued by an earlier mode.
@@ -5563,9 +5700,13 @@ fn handle_play_prepared(
     let mut invalidated_successor: Option<(SourceInfo, f32)> = None;
     let repeat_one = callback_data.is_repeat_one();
     {
-        let path = source.info.path.clone();
         let mut sources = callback_data.sources.lock();
-        if replay_keeps_successor(&sources, &path, source.info.range) {
+        if replay_keeps_successor(
+            &sources,
+            &source.info.path,
+            source.info.range,
+            source.info.http_origin.as_ref(),
+        ) {
             if repeat_one {
                 log::info!("[repeat-one] replay of current track: clearing queued successor");
                 sources.clear_next();
@@ -5591,6 +5732,22 @@ fn handle_play_prepared(
     callback_data
         .crossfade_active
         .store(false, Ordering::Relaxed);
+
+    // Change the render mode after retiring the previous source, as part of
+    // the play command. Preparing or queueing a successor must not change it.
+    use crate::audio::dsd_engine::dsd::DsdOutputMode;
+    match (callback_data.engine_dsd_mode(), source.info.dsd_mode) {
+        (EngineDsdMode::Dop, Some(DsdOutputMode::Dop))
+        | (EngineDsdMode::Native, Some(DsdOutputMode::Native)) => {
+            callback_data.set_dop_override(true);
+        }
+        (EngineDsdMode::Pcm, None | Some(DsdOutputMode::PcmDecimation))
+            if callback_data.is_dop() =>
+        {
+            callback_data.set_dop_override(false);
+        }
+        _ => {}
+    }
 
     start_playback_source(
         source,
@@ -5678,17 +5835,18 @@ fn handle_queue_next_prepared(
     decoder_handle: DecoderHandle,
     callback_data: &AudioCallbackData,
     decoders: &Arc<Mutex<Vec<DecoderHandle>>>,
-) {
+) -> bool {
     if callback_data.is_repeat_one() {
         log::info!(
             "[repeat-one] ignoring prepared queue request for {}",
             source.info.path.display()
         );
         decoder_handle.stop();
-        return;
+        return false;
     }
     source.set_replaygain_db(callback_data.get_replaygain_db());
     queue_playback_source(source, decoder_handle, callback_data, decoders);
+    true
 }
 
 fn start_playback_source(
@@ -5808,8 +5966,8 @@ fn auto_crossfade_may_be_near_end(callback_data: &AudioCallbackData) -> bool {
 ///
 /// Both locks are held across the entire check+start to prevent the audio
 /// callback from doing a hard gapless transition between the remaining check
-/// and the `crossfader.start()` call. Skipped entirely in passthrough
-/// (bit-perfect) and under 432 Hz tuning (see [`AudioCallbackData::is_crossfade_allowed`]).
+/// and the `crossfader.start()` call. See [`AudioCallbackData::is_crossfade_allowed`]
+/// for audio paths that bypass fades.
 ///
 /// `near_end_logged` throttles a diagnostic to one line per approach so a
 /// successor that never becomes ready is visible in logcat instead of failing
@@ -6478,6 +6636,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn manual_skip_uses_a_hard_transition_on_raw_dsd_even_with_crossfade_enabled() {
+        for mode in [EngineDsdMode::Dop, EngineDsdMode::Native] {
+            let data = build_dsd_engine_callback_data(mode);
+            {
+                let mut crossfader = data.crossfader.lock();
+                crossfader.set_enabled(true);
+                crossfader.set_duration(0.5);
+            }
+            let (next, _producer) = AudioSource::new(queued_source_info("next.dsf", 352_800, 2));
+            let next_identity = next.identity();
+            data.sources.lock().queue_next(next);
+            let state = Arc::new(AtomicU8::new(PlaybackState::Idle as u8));
+            let (event_tx, _event_rx) = bounded(8);
+
+            handle_skip_to_next(&data, &state, &event_tx);
+
+            assert_eq!(state.load(Ordering::Relaxed), PlaybackState::Playing as u8);
+            assert_eq!(
+                data.sources.lock().current().map(AudioSource::identity),
+                Some(next_identity)
+            );
+            assert!(!data.crossfade_active.load(Ordering::Relaxed));
+        }
+    }
+
     /// Regression for DSD silence after seeking on a native-DSD DAP.
     ///
     /// A native-DSD engine runs its raw bypass as [`PipelineMode::Dop`], so a
@@ -6623,12 +6807,14 @@ mod tests {
         assert!(replay_keeps_successor(
             &provider,
             std::path::Path::new("a.flac"),
-            PlaybackRange::default()
+            PlaybackRange::default(),
+            None,
         ));
         assert!(!replay_keeps_successor(
             &provider,
             std::path::Path::new("b.flac"),
             PlaybackRange::default(),
+            None,
         ));
 
         // The seek/replay primitive keeps the successor queued.
@@ -6637,6 +6823,7 @@ mod tests {
             &provider,
             std::path::Path::new("a.flac"),
             PlaybackRange::default(),
+            None,
         ));
         assert!(provider.has_next());
     }
@@ -6659,18 +6846,53 @@ mod tests {
         assert!(replay_keeps_successor(
             &provider,
             Path::new("album.flac"),
-            first
+            first,
+            None,
         ));
         assert!(!replay_keeps_successor(
             &provider,
             Path::new("album.flac"),
-            second
+            second,
+            None,
         ));
         assert!(!replay_keeps_successor(
             &provider,
             Path::new("album.flac"),
             PlaybackRange::default(),
+            None,
         ));
+    }
+
+    #[test]
+    fn another_http_origin_with_the_same_label_is_not_a_replay() {
+        let path = Path::new("track.wav");
+        let range = PlaybackRange::default();
+        let mut provider = SourceProvider::new(48_000, 2);
+        let mut current = build_source_with_path("track.wav", &[0.25; 8], 48_000, 2);
+        let origin = (
+            "https://example.test/first/track.wav".into(),
+            HashMap::new(),
+        );
+        let other = (
+            "https://example.test/second/track.wav".into(),
+            HashMap::new(),
+        );
+        current.info.http_origin = Some(origin.clone());
+        provider.set_current(current);
+
+        assert!(replay_keeps_successor(
+            &provider,
+            path,
+            range,
+            Some(&origin)
+        ));
+        assert!(!replay_keeps_successor(
+            &provider,
+            path,
+            range,
+            Some(&other)
+        ));
+        assert!(!replay_keeps_successor(&provider, path, range, None));
     }
 
     #[test]
@@ -7282,6 +7504,72 @@ mod tests {
         thread.join().unwrap();
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(unused_path);
+    }
+
+    #[test]
+    fn prepared_queue_acknowledges_installation_without_changing_active_dop() {
+        use crate::audio::dsd_engine::dsd::{DsdOutputMode, DsdRate};
+
+        let rate = DsdRate::Dsd128;
+        let sample_rate = rate.dop_carrier_rate();
+        let (mut handle, command_rx) = AudioEngineHandle::without_output_for_test(sample_rate);
+        handle.callback_data = Arc::new(build_dsd_engine_callback_data(EngineDsdMode::Dop));
+        let data = Arc::clone(&handle.callback_data);
+        let state = Arc::clone(&handle.state);
+        let decoders = Arc::clone(&handle.decoders);
+        let shutdown = handle.instance_token();
+        let (event_tx, _event_rx) = bounded(8);
+        let worker = std::thread::spawn(move || {
+            command_processing_loop(
+                command_rx,
+                crossbeam_channel::never(),
+                event_tx,
+                data,
+                state,
+                decoders,
+                sample_rate,
+                shutdown,
+                None,
+            );
+        });
+        let source = |path| {
+            let mut info = queued_source_info(path, sample_rate, 2);
+            info.original_sample_rate = rate.sample_rate();
+            info.dsd_mode = Some(DsdOutputMode::Dop);
+            AudioSource::new(info).0
+        };
+
+        let timeout = std::time::Duration::from_secs(2);
+        let (started, current) = handle
+            .play_prepared(source("current.dsf"), DecoderHandle::Lab)
+            .unwrap();
+        started.recv_timeout(timeout).unwrap();
+        assert!(handle
+            .callback_data
+            .dop_wire_silence
+            .load(Ordering::Relaxed));
+
+        handle.set_repeat_one(true).unwrap();
+        let rejected = handle
+            .queue_next_prepared_with_ack(source("rejected.dsf"), DecoderHandle::Lab)
+            .unwrap();
+        assert!(!rejected.recv_timeout(timeout).unwrap());
+        assert!(!handle.has_queued_next());
+
+        handle.set_repeat_one(false).unwrap();
+        let installed = handle
+            .queue_next_prepared_with_ack(source("successor.dsf"), DecoderHandle::Lab)
+            .unwrap();
+        assert!(installed.recv_timeout(timeout).unwrap());
+        assert!(handle.has_queued_next());
+        assert_eq!(handle.get_current_source(), Some(current));
+        assert!(handle.is_dop());
+        assert!(handle
+            .callback_data
+            .dop_wire_silence
+            .load(Ordering::Relaxed));
+        handle.send_command(AudioCommand::Shutdown).unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

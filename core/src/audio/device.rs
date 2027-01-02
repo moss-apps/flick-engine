@@ -826,6 +826,9 @@ mod tests {
         DeviceSignals,
     };
 
+    // Both cache tests temporarily change the same process-wide JNI probe.
+    static DSD_CACHE_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[test]
     fn detects_fiio_from_manufacturer() {
         assert_eq!(detect_dap("FiiO", "", "M23").map(|s| s.label), Some("FiiO"));
@@ -907,6 +910,7 @@ mod tests {
 
     #[test]
     fn dap_without_audio_caps_native_dsd_gets_false_without_runtime_probe() {
+        let _cache = DSD_CACHE_TEST.lock();
         crate::audio::dsd_native_jni::set_dsd_encoding_available(false);
         let profile = classify_device(DeviceSignals {
             manufacturer: "HiBy".to_string(),
@@ -943,6 +947,7 @@ mod tests {
 
     #[test]
     fn dap_with_runtime_probe_cached_gets_native_dsd() {
+        let _cache = DSD_CACHE_TEST.lock();
         crate::audio::dsd_native_jni::set_dsd_encoding_available(true);
         let profile = classify_device(DeviceSignals {
             manufacturer: "HiBy".to_string(),
@@ -954,8 +959,8 @@ mod tests {
             audio_caps: AudioCapabilities::default(),
             mango_mode: false,
         });
+        crate::audio::dsd_native_jni::set_dsd_encoding_available(false);
         assert!(profile.is_dap());
         assert!(profile.supports_native_dsd);
-        crate::audio::dsd_native_jni::set_dsd_encoding_available(false);
     }
 }

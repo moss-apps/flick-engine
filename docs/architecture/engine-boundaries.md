@@ -1,6 +1,6 @@
 # Flick Engine architecture and dependency boundaries
 
-Status: Phase 1 extraction (working tree). This document describes the rules the
+Status: Phase 1D owned engine handle. This document describes the rules the
 reusable core must keep as it evolves; see the private roadmap note at the
 repository root for the full phased plan.
 
@@ -12,22 +12,24 @@ flick-engine/
 ├── .cargo/config.toml         # Android linker flags for cpal/oboe C++
 ├── core/                      # flick-engine-core (Rust playback engine)
 │   ├── src/audio/             # decoders, DSP, playback, DSD, Oboe/AAudio
+│   ├── src/playback/          # host-independent playback orchestration
 │   ├── src/uac2/              # UAC 2.0 descriptors, negotiation, USB transport
-│   ├── src/state.rs           # engine-owned settings and DSD context
+│   ├── src/engine.rs          # FlickEngine owned public handle/lifecycle
+│   ├── src/state.rs           # EngineState owned settings and DSD context
 │   ├── src/logging.rs         # host-programmable diagnostic sink
-│   └── tests/boundaries.rs    # guards against host coupling returning
+│   └── tests/                 # boundary + playback contract guards
 ├── vendor/                    # patched/native dependencies
 └── docs/
 ```
 
 Flick Player remains a separate host application. Its Flutter Rust Bridge
-adapter stays in the Flick Player repository and consumes this core; the core
-does not depend on Flutter, Dart, or Flick Player application modules.
+adapter stays in the Flick Player repository and will delegate to this core in
+a later phase. The core has no Flutter, Dart, or Flick Player dependencies.
 
 ## Direction of dependencies
 
 ```text
- Flutter adapter (Flick Player)              Android SDK (planned)
+ Flutter adapter (planned integration)      Android SDK (planned)
               │                                       │
               └───────────────────┬───────────────────┘
                                   │
@@ -53,24 +55,61 @@ The core must not contain:
 The boundary test in `core/tests/boundaries.rs` fails if these references
 reappear in the core source or crate manifest.
 
-## State ownership
+## Engine handle and state ownership
 
-`core/src/state.rs` owns the state previously stored in Flick Player's
-`audio_api.rs`:
+`core/src/engine.rs` defines `FlickEngine`, the owned public Rust handle, and
+`EngineConfig`. A process-wide lease allows one local playback engine at a
+time. `FlickEngine::create` acquires it immediately; isolated handles from
+`FlickEngine::new()` and the process-wide convenience handle from
+`FlickEngine::shared()` acquire it on first output negotiation or
+initialization. `PlaybackController` is a compatibility alias.
 
-- pending volume, crossfade, equalizer and crossfeed settings;
+`core/src/state.rs` defines `EngineState`, owned per engine handle. It holds
+the state previously stored in Flick Player's `audio_api.rs`:
+
+- saved volume, crossfade, crossfade curve, equalizer and crossfeed settings;
 - DSD preference, track rate, source channel count and context generation;
 - native DSD failure reporting;
-- the engine manager and (Android) USB reconnect target.
+- Android USB reconnect target and idle-resume ticket;
+- runtime configuration (DAP bit-perfect, 432 Hz tuning).
 
-Playback settings survive engine recreation (output stream reopen, sample-rate
-change, USB rebuild) through this module. Host adapters call the state setters
-and queries rather than acting as the store the engine reads back from.
+Each engine manager and audio handle receives the same owned `Arc<EngineState>`;
+there are no process-global playback settings or DSD statics. Playback settings
+survive output recreation (stream reopen, sample-rate change, USB rebuild)
+within that engine. Host adapters configure or query the engine handle rather
+than acting as the store the engine reads back from.
 
-The current implementation retains process-global statics for behavioral
-equivalence with Flick Player. Moving these behind an explicit owned engine
-handle (single active engine per process) is the next Phase 1 step and must
-preserve the existing regression cases.
+## Public lifecycle
+
+`FlickEngine` exposes typed lifecycle operations: `create`, `configure`, `play`
+(local/HTTP), queue, `pause`, `resume`, `seek`, `stop`, `skip_to_next`, events
+and queries, diagnostics, settings, and `release` (`shutdown` on the
+compatibility API). Errors use the typed `PlaybackError` enum, including
+`EngineAlreadyActive`, `EngineReleased`, and `InvalidConfiguration`.
+
+## Playback orchestration
+
+`core/src/playback/` owns the lifecycle that host adapters previously had to
+duplicate:
+
+- `preparation`: position/range validation, local and HTTP probing, decoder
+  spawning, and PCM/DSD/WavPack source preparation;
+- `negotiation`: output-rate resolution, DSD policy negotiation and carrier
+  verification, and explicit fallback reporting;
+- `queue`: track engine plans, gapless compatibility, and crossfade rate
+  pinning for PCM successors only;
+- `usb_resume`: direct USB reconnect/idle-resume guards, keeping session
+  ownership on Android + UAC2 and preserving host policy outside the engine;
+- `controller`: `FlickEngine` playback methods (prepare/play/pause/resume/
+  seek/stop/queue/skip/shutdown), settings, and read-only queries with native
+  acknowledgment waits performed outside the manager lock;
+- `error` and `diagnostics`: typed `PlaybackError` variants and structured
+  runtime snapshots whose fidelity claim is always `not_measured`.
+
+Queue requests return a `QueueOutcome` that reports whether the command thread
+installed or skipped a successor. `NextTrackReady` separately reports when
+audio is buffered. Host adapters remain responsible for UX policy,
+playback-mode preferences and how diagnostics are presented.
 
 ## Platform and fidelity invariants
 

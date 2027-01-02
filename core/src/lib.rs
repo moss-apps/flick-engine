@@ -5,11 +5,13 @@
 //! translate their own APIs into the engine's public surface.
 
 pub mod audio;
+pub mod engine;
 pub mod logging;
+pub mod playback;
 pub mod state;
 pub mod uac2;
 
-pub use state::ENGINE_MANAGER;
+pub use engine::{EngineConfig, FlickEngine};
 
 use std::sync::atomic::AtomicBool;
 

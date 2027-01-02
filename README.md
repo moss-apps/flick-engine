@@ -52,6 +52,24 @@ examples/       # Standalone Android player demo (planned)
 docs/           # Architecture, development records, licensing inventory, SDK docs
 ```
 
+## Rust core API (early)
+
+```rust
+use flick_engine_core::{EngineConfig, FlickEngine};
+
+let engine = FlickEngine::create(EngineConfig::default())?;
+let track = engine.play("track.flac", None, None, None)?;
+engine.pause()?;
+engine.seek(30.0)?;
+engine.release()?;
+```
+
+One engine at a time can reserve local playback output in the process.
+`FlickEngine::create` reserves it immediately; `new` and `shared` do so when
+they first negotiate or open output. `engine.configure(&config)` updates
+runtime configuration. Diagnostics report requested versus negotiated output
+and keep fidelity at `not_measured`.
+
 The layout is introduced incrementally as the extraction progresses. See
 [`docs/architecture/engine-boundaries.md`](docs/architecture/engine-boundaries.md)
 for the current dependency rules and
@@ -62,8 +80,9 @@ for the pre-release licensing audit status.
 
 1. **In progress:** extract the Rust playback core into this repository and
    decouple it from Flick Player and Flutter Rust Bridge. The core modules are
-   now here and host-independent at the source/import boundary; the owned
-   public engine API and Flick Player dependency swap are next.
+   here and host-independent at the source/import boundary, and the owned
+   public `FlickEngine` Rust handle/state API is available; the Flick Player
+   dependency swap is next.
 2. Provide a Kotlin-first Android SDK with JNI bindings, USB permission and
    attachment handling, and prebuilt AARs.
 3. Prove the boundary with a standalone Kotlin demo app that uses only the

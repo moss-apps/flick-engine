@@ -27,7 +27,9 @@ pub struct PlaybackRange {
 }
 
 impl PlaybackRange {
-    pub(crate) fn validate(self) -> Result<Self, String> {
+    /// Validate a logical track range. Bounds are file-relative seconds; the
+    /// end is exclusive and may be omitted to decode to EOF.
+    pub fn validate(self) -> Result<Self, String> {
         if !self.start_secs.is_finite() || self.start_secs < 0.0 {
             return Err("Invalid playback range start".to_string());
         }
